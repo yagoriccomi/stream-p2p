@@ -436,7 +436,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                 "assigned" => {
                     let parent = m["parent"].as_str().unwrap_or_default();
                     jitter_ms = m["jitterMs"].as_f64().unwrap_or(0.0);
-                    eprintln!("assistindo: pai {}, buffer {jitter_ms} ms", &parent[..parent.len().min(6)]);
+                    eprintln!("assistindo: pai {}, buffer {jitter_ms} ms", parent.chars().take(6).collect::<String>());
                 }
                 "jitter" => jitter_ms = m["jitterMs"].as_f64().unwrap_or(jitter_ms),
                 // ponytail: no relay yet; a child the server hangs on us gets no video (relay slice).

@@ -34,7 +34,10 @@ impl Decoder {
             mgr.ResetDevice(device, token)?;
             mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)?;
             mft.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1)?;
-            let _ = mft.cast::<ICodecAPI>()?.SetValue(&CODECAPI_AVLowLatencyMode, &crate::encode::var_bool(true));
+            // VT_UI4: the MS decoder rejects VT_BOOL with E_INVALIDARG.
+            if let Err(e) = mft.cast::<ICodecAPI>()?.SetValue(&CODECAPI_AVLowLatencyMode, &crate::encode::var_u32(1)) {
+                eprintln!("decodificador: CODECAPI_AVLowLatencyMode recusado: {e}");
+            }
             let t = MFCreateMediaType()?;
             t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
