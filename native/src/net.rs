@@ -62,7 +62,19 @@ pub enum Answer {
 impl Peer {
     /// New connection to `id` with an offer; returns the peer and the `signal` data to send.
     pub fn offer(id: &str, addr: SocketAddr, profile: Profile) -> (Peer, Value) {
-        let mut b = Rtc::builder().clear_codecs().enable_opus(true, false);
+        Self::build(id, addr, profile, false)
+    }
+
+    /// A relay child (viewer.rs): RTP mode, the parent's packets go out with their payload intact.
+    /// ponytail: always offers 42e01f; the forwarded stream keeps the parent's profile, which the
+    /// H.264 decoders in Chrome/Edge and Media Foundation take anyway. Pass the parent's profile
+    /// when a strict decoder (Firefox) has to be a child.
+    pub fn relay_offer(id: &str, addr: SocketAddr) -> (Peer, Value) {
+        Self::build(id, addr, Profile::ConstrainedBaseline, true)
+    }
+
+    fn build(id: &str, addr: SocketAddr, profile: Profile, rtp_mode: bool) -> (Peer, Value) {
+        let mut b = Rtc::builder().set_rtp_mode(rtp_mode).set_stats_interval(rtp_mode.then_some(Duration::from_secs(2))).clear_codecs().enable_opus(true, false);
         b.codec_config().add_h264(PT_H264.into(), Some((PT_H264 + 1).into()), true, profile.level_id());
         let mut rtc = b.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));

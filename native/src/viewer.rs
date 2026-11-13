@@ -3,7 +3,10 @@
 //! swap chain in its own window, and plays Opus through WASAPI, lined up with the video by the
 //! RTCP Sender Reports. Latency is read from the bench clock in the picture up to the vsync
 //! (GetFrameStatistics). `{"cmd":"stats"}` on stdin prints the window's numbers and resets them.
-use std::collections::VecDeque;
+//! Slice 3, relay: children the server hangs on us get the parent's RTP as it arrives, payload,
+//! sequence numbers and timestamps intact (str0m RTP mode, ported from e2e/bench/native), before
+//! our own jitter buffer and decoder. Their keyframe requests go up at most every 500 ms.
+use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -15,6 +18,7 @@ use serde_json::{json, Value};
 use str0m::change::SdpOffer;
 use str0m::media::{KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::{RawPacket, RtpWrite, SeqNo};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 use windows::core::{w, Result, HSTRING};
@@ -26,6 +30,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::decode::{Decoder, Frame};
+use crate::net::{Answer, Peer, PT_H264, PT_OPUS};
 
 const PLI_GAP: f64 = 0.5; // at most one keyframe request per 500 ms
 const RESET_S: f64 = 1.0; // arrival-minus-media time jumping this much is a new stream
@@ -317,6 +322,7 @@ struct Up {
     nid: String,
     video: Option<Mid>,
     audio: Option<Mid>,
+    seq: [Option<SeqNo>; 2], // last extended sequence number seen (video, audio)
 }
 
 #[derive(Default)]
@@ -334,6 +340,9 @@ struct Stats {
     sumsq: f64,
     samples: u64,
     skew_ms: Vec<f64>,
+    fwd_pkts: u64,
+    fwd_ms: Vec<f64>,
+    up_plis: u32,
 }
 
 fn pct(v: &mut [f64], p: usize) -> Option<f64> {
@@ -410,6 +419,9 @@ pub fn run(server: &str, code: &str, name: &str) {
     // Test hook: drop 1 in N incoming packets (exercises freeze + PLI end to end).
     let loss: u64 = std::env::var("SP2P_TEST_LOSS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut rx_n = 0u64;
+    let mut kids: HashMap<String, Peer> = HashMap::new();
+    let mut kid_key = false; // a child asked for a keyframe
+    let mut kid_rtt: HashMap<String, f64> = HashMap::new();
 
     loop {
         if !screen.pump() {
@@ -425,6 +437,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                 "_closed" => {
                     eprintln!("servidor: conexão caiu ({}); tentando de novo", m["reason"].as_str().unwrap_or("?"));
                     up = None;
+                    kids.clear();
                 }
                 "hello" => signaling.send(json!({"type": "join", "code": code, "name": name, "device": device_id})),
                 "error" => {
@@ -439,19 +452,35 @@ pub fn run(server: &str, code: &str, name: &str) {
                     eprintln!("assistindo: pai {}, buffer {jitter_ms} ms", parent.chars().take(6).collect::<String>());
                 }
                 "jitter" => jitter_ms = m["jitterMs"].as_f64().unwrap_or(jitter_ms),
-                // ponytail: no relay yet; a child the server hangs on us gets no video (relay slice).
-                "child" => eprintln!("aviso: o servidor pendurou um espectador em nós; repasse ainda não existe no app nativo"),
+                "child" => {
+                    let id = m["id"].as_str().unwrap_or_default().to_string();
+                    let (p, data) = Peer::relay_offer(&id, addr);
+                    signaling.send(json!({"type": "signal", "to": id, "data": data}));
+                    eprintln!("repasse: oferta para {}", &id[..id.len().min(6)]);
+                    kids.insert(id, p);
+                }
+                "childGone" => {
+                    kids.remove(m["id"].as_str().unwrap_or_default());
+                }
                 "streamEnded" => {
                     eprintln!("transmissão encerrada");
                     up = None;
+                    kids.clear();
                 }
                 "signal" => {
                     let (from, data) = (m["from"].as_str().unwrap_or_default(), &m["data"]);
+                    if let Some(p) = kids.get_mut(from) {
+                        if let Answer::Refused(why) = p.signal(data) {
+                            eprintln!("repasse: {} recusou ({why})", &from[..from.len().min(6)]);
+                            kids.remove(from);
+                        }
+                        continue;
+                    }
                     let nid = data["nid"].as_str().unwrap_or_default();
                     if let Some(sdp) = data["sdp"]["sdp"].as_str().filter(|_| data["sdp"]["type"] == "offer") {
                         // A new offer (first, re-parent or the parent's recover) replaces the link.
                         let answer = SdpOffer::from_sdp_string(sdp).map_err(|e| e.to_string()).and_then(|o| {
-                            let mut rtc = Rtc::builder().clear_codecs().enable_opus(true, false).enable_h264(true).set_stats_interval(Some(Duration::from_secs(2))).build(Instant::now());
+                            let mut rtc = Rtc::builder().enable_raw_packets(true).clear_codecs().enable_opus(true, false).enable_h264(true).set_stats_interval(Some(Duration::from_secs(2))).build(Instant::now());
                             rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
                             let a = rtc.sdp_api().accept_offer(o).map_err(|e| e.to_string())?;
                             Ok((rtc, a.to_sdp_string()))
@@ -459,7 +488,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                         match answer {
                             Ok((rtc, a)) => {
                                 signaling.send(json!({"type": "signal", "to": from, "data": {"sdp": {"type": "answer", "sdp": a}, "nid": nid}}));
-                                up = Some(Up { rtc, from: from.into(), nid: nid.into(), video: None, audio: None });
+                                up = Some(Up { rtc, from: from.into(), nid: nid.into(), video: None, audio: None, seq: [None; 2] });
                                 (vsr, asr, v_off, need_key) = (None, None, None, true);
                                 vj.clear();
                                 aj.clear();
@@ -480,17 +509,20 @@ pub fn run(server: &str, code: &str, name: &str) {
 
         // ── network ──
         let now = Instant::now();
-        if let Some(u) = up.as_mut() {
-            while let Ok((n, from)) = sock.recv_from(&mut buf) {
-                busy = true;
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            busy = true;
+            let Ok(contents) = buf[..n].try_into() else { continue };
+            let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source: from, destination: addr, contents });
+            if let Some(u) = up.as_mut().filter(|u| u.rtc.accepts(&input)) {
                 rx_n += 1;
-                if loss > 0 && rx_n % loss == 0 {
-                    continue;
+                if loss == 0 || rx_n % loss != 0 {
+                    let _ = u.rtc.handle_input(input);
                 }
-                if let Ok(contents) = buf[..n].try_into() {
-                    let _ = u.rtc.handle_input(Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source: from, destination: addr, contents }));
-                }
+            } else if let Some(c) = kids.values_mut().find(|c| c.rtc.accepts(&input)) {
+                let _ = c.rtc.handle_input(input);
             }
+        }
+        if let Some(u) = up.as_mut() {
             let _ = u.rtc.handle_input(Input::Timeout(Instant::now()));
             loop {
                 match u.rtc.poll_output() {
@@ -513,6 +545,32 @@ pub fn run(server: &str, code: &str, name: &str) {
                     }
                     // ponytail: need = 3 × RTP jitter (the web's fallback), not jitterBufferMinimumDelay.
                     Ok(Output::Event(Event::MediaIngressStats(m))) if Some(m.mid) == u.video => need_ms = 3.0 * m.jitter as f64 / 90.0,
+                    // The relay: each RTP packet as it arrives (after SRTP and dedupe), to every child.
+                    // ponytail: str0m's raw-packet tap copies each packet once more (~1 MB/s at
+                    // 8 Mbps); RTP mode upstream would need our own depacketizer for the viewer.
+                    // Packets the parent resends over RTX are not forwarded: a child NACKs us and
+                    // gets them from our send history, or freezes until a keyframe.
+                    Ok(Output::Event(Event::RawPacket(p))) => {
+                        let RawPacket::RtpRx(h, data) = *p else { continue };
+                        let Some(mid) = u.rtc.direct_api().stream_rx(&h.ssrc).map(|s| s.mid()) else { continue };
+                        let (pt, i) = if Some(mid) == u.video { (PT_H264, 0) } else if Some(mid) == u.audio { (PT_OPUS, 1) } else { continue };
+                        let seq = h.sequence_number(u.seq[i]);
+                        u.seq[i] = Some(seq);
+                        if kids.is_empty() {
+                            continue;
+                        }
+                        let payload: Arc<[u8]> = data.into();
+                        for c in kids.values_mut().filter(|c| c.connected) {
+                            let m = if i == 0 { c.video } else { c.audio };
+                            if let Some(tx) = c.rtc.direct_api().stream_tx_by_mid(m, None) {
+                                tx.write_rtp(RtpWrite::new(pt.into(), seq, h.timestamp, now, payload.clone()).marker(h.marker).ext_vals(h.ext_vals.clone()).nackable(true));
+                                st.fwd_pkts += 1;
+                            }
+                        }
+                        if st.fwd_ms.len() < 100_000 {
+                            st.fwd_ms.push(now.elapsed().as_secs_f64() * 1000.0); // receive pass start to write
+                        }
+                    }
                     Ok(Output::Event(Event::MediaData(d))) => {
                         let sr = d.last_sender_info.map(|s| (s.ntp_time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(), s.rtp_time.numer()));
                         let arrival = secs(d.network_time);
@@ -533,8 +591,44 @@ pub fn run(server: &str, code: &str, name: &str) {
                     }
                 }
             }
-        } else {
-            while sock.recv_from(&mut buf).is_ok() {}
+        }
+        let tnow = Instant::now();
+        for c in kids.values_mut() {
+            let _ = c.rtc.handle_input(Input::Timeout(tnow));
+            loop {
+                match c.rtc.poll_output() {
+                    Ok(Output::Timeout(_)) => break,
+                    Ok(Output::Transmit(t)) => {
+                        let _ = sock.send_to(&t.contents, t.destination);
+                    }
+                    Ok(Output::Event(Event::Connected)) => {
+                        (c.connected, c.tries, kid_key) = (true, 0, true);
+                        eprintln!("repasse: {} conectado", &c.id[..c.id.len().min(6)]);
+                    }
+                    Ok(Output::Event(Event::KeyframeRequest(_))) => kid_key = true,
+                    Ok(Output::Event(Event::PeerStats(p))) => {
+                        if let Some(rtt) = p.selected_candidate_pair.and_then(|x| x.current_round_trip_time).or(p.rtt) {
+                            kid_rtt.insert(c.id.clone(), rtt.as_secs_f64() * 1000.0);
+                        }
+                    }
+                    Ok(Output::Event(_)) => {}
+                    Err(e) => {
+                        eprintln!("repasse {}: {e}", &c.id[..c.id.len().min(6)]);
+                        c.rtc.disconnect();
+                        break;
+                    }
+                }
+            }
+        }
+        // Re-offer to children that never connected or dropped (deadline 10 s, backoff 1/2/4/5 s).
+        let retry: Vec<String> = kids.values().filter(|p| p.needs_retry(tnow)).map(|p| p.id.clone()).collect();
+        for id in retry {
+            let tries = kids[&id].tries + 1;
+            eprintln!("repasse: refazendo a conexão com {} (tentativa {tries})", &id[..id.len().min(6)]);
+            let (mut np, data) = Peer::relay_offer(&id, addr);
+            np.tries = tries;
+            signaling.send(json!({"type": "signal", "to": id, "data": data}));
+            kids.insert(id, np);
         }
         let ts = secs(now);
 
@@ -637,12 +731,14 @@ pub fn run(server: &str, code: &str, name: &str) {
             }
         }
 
-        // ── keyframe request while frozen ──
+        // ── keyframe request while frozen, or for a child (one throttle: at most 1 per 500 ms up) ──
         if let Some(u) = up.as_mut() {
-            if need_key && u.rtc.is_connected() && pli.take(ts) {
+            if (need_key || kid_key) && u.rtc.is_connected() && pli.take(ts) {
                 if let Some(mut w) = u.video.and_then(|m| u.rtc.writer(m)) {
                     if w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok() {
                         st.plis += 1;
+                        st.up_plis += kid_key as u32;
+                        kid_key = false;
                     }
                 }
             }
@@ -656,6 +752,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                 st_at = Instant::now();
                 let mut lat = s.lat;
                 let mut skew = s.skew_ms;
+                let mut fwd = s.fwd_ms;
                 let rms = if s.samples > 0 { (s.sumsq / s.samples as f64).sqrt() } else { 0.0 };
                 crate::out(json!({
                     "fps": (s.presents as f64 / secs * 10.0).round() / 10.0, "w": size.0, "h": size.1,
@@ -664,6 +761,9 @@ pub fn run(server: &str, code: &str, name: &str) {
                     "jitterMs": jitter_ms, "workingSetMB": (crate::ui::working_set_mb() * 10.0).round() / 10.0,
                     "audio": {"packets": s.audio_packets, "rmsDb": if rms > 0.0 { (20.0 * rms.log10()).round() } else { -100.0 },
                               "avSkewMs": pct(&mut skew, 50), "adjMs": (adj * 1000.0).round(), "deviceMs": dev_lat.load(Ordering::Relaxed) / 1000},
+                    "relay": {"children": kids.len(), "connected": kids.values().filter(|c| c.connected).count(), "packets": s.fwd_pkts,
+                              "fwdMsP50": pct(&mut fwd, 50), "fwdMsP95": pct(&mut fwd, 95), "fwdMsMax": fwd.last().copied(), "childPlis": s.up_plis,
+                              "childRttMs": kid_rtt.iter().filter(|(k, _)| kids.contains_key(*k)).map(|(_, v)| v.round()).collect::<Vec<_>>()},
                 }));
             }
         }
