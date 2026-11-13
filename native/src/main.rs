@@ -238,6 +238,7 @@ fn main() {
     let mut src_bytes = 0u64;
     let mut src_frames = 0u64;
     let mut buf = vec![0u8; 2000];
+    let mut host_send_err = 0u64;
 
     loop {
         let mut busy = false;
@@ -336,6 +337,7 @@ fn main() {
                     "encodeMsAvg": if c.encoded > 0 { c.enc_ms / c.encoded as f64 } else { 0.0 },
                     "peers": peers.len(), "connected": peers.values().filter(|p| p.connected).count(),
                     "audioSamples": audio.samples, "code": code, "live": live,
+                    "turn": {"sent": relays.sent, "recvd": relays.recvd, "noPerm": relays.no_perm}, "hostSendErr": host_send_err,
                 }})),
                 "bitrate" => {
                     let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
@@ -498,13 +500,13 @@ fn main() {
             relays.add(servers);
         }
         relays.tick();
-        let drain = |p: &mut Peer, want_key: &mut bool, relays: &mut turn::Relays| -> Instant {
+        let drain = |p: &mut Peer, want_key: &mut bool, relays: &mut turn::Relays, host_send_err: &mut u64| -> Instant {
             loop {
                 match p.rtc.poll_output() {
                     Ok(Output::Timeout(t)) => return t,
                     Ok(Output::Transmit(t)) => {
-                        if !relays.send(t.source, t.destination, &t.contents) {
-                            let _ = sock.send_to(&t.contents, t.destination);
+                        if !relays.send(t.source, t.destination, &t.contents) && sock.send_to(&t.contents, t.destination).is_err() {
+                            *host_send_err += 1;
                         }
                     }
                     Ok(Output::Event(Event::Connected)) => {
@@ -527,7 +529,7 @@ fn main() {
             }
         };
         for p in peers.values_mut() {
-            timeout = timeout.min(drain(p, &mut want_key, &mut relays));
+            timeout = timeout.min(drain(p, &mut want_key, &mut relays, &mut host_send_err));
         }
         while let Ok((n, from)) = sock.recv_from(&mut buf) {
             busy = true;
@@ -552,15 +554,23 @@ fn main() {
             if now >= timeout || busy {
                 let _ = p.rtc.handle_input(Input::Timeout(now));
             }
-            drain(p, &mut want_key, &mut relays);
+            drain(p, &mut want_key, &mut relays, &mut host_send_err);
         }
 
         // ── re-offer to viewers that never connected or dropped (web/stream.js recover) ──
+        // New TURN credentials: move connected viewers to the new allocation before the old dies.
+        let fresh = relays.candidates();
+        for p in peers.values_mut().filter(|p| p.connected && p.stale(&fresh)) {
+            eprintln!("espectador {}: renovando TURN", &p.id[..p.id.len().min(6)]);
+            for data in p.renew(fresh.clone()) {
+                signaling.send(json!({"type": "signal", "to": p.id, "data": data}));
+            }
+        }
         let retry: Vec<String> = peers.values().filter(|p| p.needs_retry(now)).map(|p| p.id.clone()).collect();
         for id in retry {
             let tries = peers[&id].tries + 1;
             eprintln!("espectador {}: refazendo a conexão (tentativa {tries})", &id[..id.len().min(6)]);
-            let (mut np, data) = Peer::offer(&id, addr, &relays.candidates(), profile);
+            let (mut np, data) = Peer::offer(&id, addr, &fresh, profile);
             np.tries = tries;
             signaling.send(json!({"type": "signal", "to": id, "data": data}));
             peers.insert(id, np);

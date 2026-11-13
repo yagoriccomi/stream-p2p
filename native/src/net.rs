@@ -33,7 +33,20 @@ pub fn local_ip() -> String {
 pub fn bind() -> std::io::Result<UdpSocket> {
     let sock = UdpSocket::bind((local_ip().as_str(), 0))?;
     sock.set_nonblocking(true)?;
+    big_buffers(&sock);
     Ok(sock)
+}
+
+/// SO_SNDBUF/SO_RCVBUF of 4 MB (Windows default 64 KB): a 1080p keyframe is ~150 datagrams
+/// sent in one burst.
+pub fn big_buffers(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
+    let size = (4i32 << 20).to_ne_bytes();
+    for opt in [SO_SNDBUF, SO_RCVBUF] {
+        // SAFETY: valid socket handle owned by `sock`, 4-byte int option.
+        unsafe { setsockopt(SOCKET(sock.as_raw_socket() as usize), SOL_SOCKET, opt, Some(&size)) };
+    }
 }
 
 /// Random 8-hex-char negotiation id (web: randomId().slice(0, 8)).
@@ -53,6 +66,8 @@ pub struct Peer {
     pub offered_at: Instant,
     pub connected: bool,
     pub tries: u32,
+    /// Relay candidates given to this viewer.
+    pub relays: Vec<Candidate>,
 }
 
 pub enum Answer {
@@ -84,7 +99,7 @@ impl Peer {
         let (offer, pending) = api.apply().expect("offer with media");
         let nid = nid();
         let data = json!({"sdp": {"type": "offer", "sdp": offer.to_sdp_string()}, "nid": nid});
-        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0 };
+        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, relays: relays.to_vec() };
         (peer, data)
     }
 
@@ -112,6 +127,27 @@ impl Peer {
             },
             Err(e) => Answer::Refused(format!("{e}")),
         }
+    }
+
+    /// New TURN credentials: trickle the new relay candidates into this connection and drop the
+    /// old ones, so ICE moves to the new allocation without a new PeerConnection. Returns the
+    /// `signal` data to send.
+    pub fn renew(&mut self, relays: Vec<Candidate>) -> Vec<Value> {
+        let mut out = vec![];
+        for c in &relays {
+            if self.rtc.add_local_candidate(c.clone()).is_some() {
+                out.push(json!({"candidate": {"candidate": c.to_sdp_string(), "sdpMid": self.video.to_string(), "sdpMLineIndex": 0}, "nid": self.nid}));
+            }
+        }
+        for c in std::mem::replace(&mut self.relays, relays) {
+            self.rtc.direct_api().invalidate_candidate(&c);
+        }
+        out
+    }
+
+    /// The relays given to this viewer are not `fresh` (the newest allocations).
+    pub fn stale(&self, fresh: &[Candidate]) -> bool {
+        !fresh.is_empty() && self.relays.iter().map(Candidate::addr).ne(fresh.iter().map(Candidate::addr))
     }
 
     /// When to offer again: not connected 10 s after the offer, or the connection died.
@@ -196,5 +232,18 @@ mod tests {
         assert!(p.needs_retry(t + CONNECT_TIMEOUT));
         p.connected = true;
         assert!(!p.needs_retry(t + Duration::from_secs(60)), "connected and alive: keep");
+    }
+
+    #[test]
+    fn renew_swaps_relay_candidates() {
+        let relay = |port| Candidate::relayed(([127, 0, 0, 1], port).into(), addr(), "udp").unwrap();
+        let (mut p, _) = Peer::offer("v1", addr(), &[relay(6000)], Profile::ConstrainedBaseline);
+        assert!(!p.stale(&[relay(6000)]) && !p.stale(&[]), "same relay or none ready: keep");
+        assert!(p.stale(&[relay(6001)]));
+        let sig = p.renew(vec![relay(6001)]);
+        assert_eq!(sig.len(), 1);
+        assert!(sig[0]["candidate"]["candidate"].as_str().unwrap().contains(" 6001 typ relay"));
+        assert_eq!(sig[0]["nid"], p.nid.as_str());
+        assert!(!p.stale(&[relay(6001)]));
     }
 }
