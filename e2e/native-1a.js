@@ -12,6 +12,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
@@ -24,7 +25,7 @@ const { values: opt } = parseArgs({ options: {
 } });
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
-const PORT = 3990 + Math.floor(Math.random() * 9);
+const PORT = await new Promise((r) => { const s = net.createServer().listen(0, () => { const p = s.address().port; s.close(() => r(p)); }); });
 const BASE = `http://localhost:${PORT}`;
 const MEASURE_MS = Number(opt['measure-ms']);
 const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100 };
