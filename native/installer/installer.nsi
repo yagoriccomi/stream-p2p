@@ -18,10 +18,6 @@ OutFile "..\target\release\stream-p2p-native_${VERSION}_x64-setup.exe"
 InstallDir "$LOCALAPPDATA\${NAME}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-VIProductVersion "${VERSION}.0"
-VIAddVersionKey "ProductName" "${NAME}"
-VIAddVersionKey "FileVersion" "${VERSION}"
-VIAddVersionKey "FileDescription" "Transmissão de tela P2P entre amigos"
 
 !define MUI_ICON "..\assets\icon.ico"
 !define MUI_UNICON "..\assets\icon.ico"
@@ -32,6 +28,11 @@ VIAddVersionKey "FileDescription" "Transmissão de tela P2P entre amigos"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "PortugueseBR"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductName" "${NAME}"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileDescription" "Transmissão de tela P2P entre amigos"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "LegalCopyright" "Stream P2P"
 
 ; An open copy (or the one that launched this update on quit) must let go of the exe first.
 !macro CLOSE_APP
