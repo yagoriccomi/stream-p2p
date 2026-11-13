@@ -1,23 +1,36 @@
 //! TURN relay candidates (slice 5), like the web client: /ice.json lists TURN servers with
-//! short-lived credentials, reloaded every hour. Each allocation owns a UDP socket: a TURN server
-//! keys allocations by 5-tuple, so a renewed credential needs a fresh local port.
+//! short-lived credentials, reloaded every hour. Each allocation owns a UDP socket or a TCP/TLS
+//! connection: a TURN server keys allocations by 5-tuple, so a renewed credential needs a fresh
+//! local port. The relayed address is always UDP toward the peer; only the leg to the server
+//! changes. Order per credential: UDP, then TCP, then TLS, each tried when the previous fails.
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use str0m::Candidate;
 use turn_client_proto::api::{SendError, TurnConfig, TurnEvent, TurnPollRet, TurnRecvRet};
+use turn_client_proto::client::TurnClient;
 use turn_client_proto::prelude::*;
 use turn_client_proto::stun::agent::Transmit;
 use turn_client_proto::stun::types::TransportType;
 use turn_client_proto::types::TurnCredentials;
+use turn_client_proto::tcp::TurnClientTcp;
 use turn_client_proto::udp::TurnClientUdp;
 
 const RELOAD: Duration = Duration::from_secs(3600); // web/app.js ICE_REFRESH_MS
 const IDLE: Duration = Duration::from_secs(5); // a retired allocation nobody sends through is deleted
 const UDP: TransportType = TransportType::Udp;
+/// No relay address this long after the attempt: try the next transport.
+const ALLOC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Media frames waiting this long for a TCP/TLS write are dropped, as a full UDP buffer would:
+/// without it a slow server (or busy machine) grows an unbounded backlog, seconds of latency.
+const STALE: Duration = Duration::from_millis(250);
+/// One write to the TCP/TLS stream: a whole TURN frame, and when it was queued if it is media
+/// (droppable); None for TURN control messages, never dropped.
+type Frame = (Vec<u8>, Option<Instant>);
 // Pacing of datagrams to the TURN server. str0m runs without BWE (no pacer), so a keyframe leaves
 // as one burst of ~150 datagrams, more than a TURN server's default 64 KB receive buffer holds
 // (pion on Windows dropped ~5% of a 1080p60 stream). Chrome paces; this does the same, coarsely,
@@ -25,16 +38,41 @@ const UDP: TransportType = TransportType::Udp;
 const PACE_BPS: f64 = 50e6 / 8.0; // bytes/s, ~6x the default 8 Mbps stream (200 Mbps still lost)
 const PACE_BURST: f64 = 16_384.0; // bytes sent back to back at most
 
-pub struct Server {
+/// Transport of the leg to the TURN server, in fallback order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Udp,
+    Tcp,
+    Tls,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Udp => "udp",
+            Kind::Tcp => "tcp",
+            Kind::Tls => "tls",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Target {
+    kind: Kind,
     addr: SocketAddr,
+    /// Host name for TLS (SNI and certificate check).
+    host: String,
+}
+
+/// One credential (an iceServers entry) and its URLs in fallback order.
+pub struct Server {
+    targets: Vec<Target>,
     user: String,
     pass: String,
 }
 
-/// `turn:` URLs of /ice.json as (host:port, username, credential).
-/// ponytail: UDP only; `turns:` and `?transport=tcp` need a TCP/TLS TURN client
-/// (turn-client-proto TurnClientTcp + turn-client-rustls), add when a network blocks UDP.
-pub fn turn_urls(ice: &Value) -> Vec<(String, String, String)> {
+/// `turn:`/`turns:` URLs of /ice.json as (transport, host:port, username, credential).
+pub fn turn_urls(ice: &Value) -> Vec<(Kind, String, String, String)> {
     let mut out = vec![];
     for s in ice["iceServers"].as_array().into_iter().flatten() {
         let (Some(user), Some(pass)) = (s["username"].as_str(), s["credential"].as_str()) else { continue };
@@ -44,13 +82,18 @@ pub fn turn_urls(ice: &Value) -> Vec<(String, String, String)> {
             _ => vec![],
         };
         for u in urls {
-            let Some(rest) = u.strip_prefix("turn:") else { continue };
+            let (tls, rest) = match (u.strip_prefix("turns:"), u.strip_prefix("turn:")) {
+                (Some(r), _) => (true, r),
+                (_, Some(r)) => (false, r),
+                _ => continue,
+            };
             let (host, query) = rest.split_once('?').unwrap_or((rest, ""));
-            if query.contains("transport=tcp") || host.is_empty() {
+            if host.is_empty() {
                 continue;
             }
-            let host = if host.contains(':') { host.to_string() } else { format!("{host}:3478") };
-            out.push((host, user.to_string(), pass.to_string()));
+            let kind = if tls { Kind::Tls } else if query.contains("transport=tcp") { Kind::Tcp } else { Kind::Udp };
+            let host = if host.contains(':') { host.to_string() } else { format!("{host}:{}", if tls { 5349 } else { 3478 }) };
+            out.push((kind, host, user.to_string(), pass.to_string()));
         }
     }
     out
@@ -91,18 +134,24 @@ pub fn watch(server: String) -> Receiver<Vec<Server>> {
     std::thread::spawn(move || loop {
         match fetch(&server) {
             Ok(ice) => {
-                let list: Vec<Server> = turn_urls(&ice)
-                    .into_iter()
-                    .filter_map(|(hp, user, pass)| {
-                        let addr = hp.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4);
-                        if addr.is_none() {
-                            eprintln!("TURN: {hp} sem endereço IPv4");
-                        }
-                        Some(Server { addr: addr?, user, pass })
-                    })
-                    .collect();
+                let mut list: Vec<Server> = vec![];
+                for (kind, hp, user, pass) in turn_urls(&ice) {
+                    let Some(addr) = hp.to_socket_addrs().ok().and_then(|mut a| a.find(SocketAddr::is_ipv4)) else {
+                        eprintln!("TURN: {hp} sem endereço IPv4");
+                        continue;
+                    };
+                    let host = hp.rsplit_once(':').map_or(hp.as_str(), |h| h.0).to_string();
+                    let t = Target { kind, addr, host };
+                    match list.iter_mut().find(|s| s.user == user && s.pass == pass) {
+                        Some(s) => s.targets.push(t),
+                        None => list.push(Server { targets: vec![t], user, pass }),
+                    }
+                }
+                for s in &mut list {
+                    s.targets.sort_by_key(|t| t.kind); // stable: URL order within a transport
+                }
                 if list.is_empty() {
-                    eprintln!("TURN: nenhum servidor TURN UDP em /ice.json; só conexão direta");
+                    eprintln!("TURN: nenhum servidor TURN em /ice.json; só conexão direta");
                 }
                 if tx.send(list).is_err() {
                     return;
@@ -117,21 +166,142 @@ pub fn watch(server: String) -> Receiver<Vec<Server>> {
     rx
 }
 
+enum Io {
+    Udp { sock: UdpSocket, paced: Sender<(Vec<u8>, SocketAddr)> },
+    /// TCP or TLS byte stream run by a thread (stream()); a closed channel means it died.
+    Stream { tx: Sender<Frame>, rx: Receiver<Vec<u8>>, paced: Sender<(Vec<u8>, SocketAddr)> },
+}
+
 struct Alloc {
-    client: TurnClientUdp,
-    sock: UdpSocket,
+    client: TurnClient,
+    io: Io,
+    kind: Kind,
     local: SocketAddr,
     used: Instant,
+    born: Instant,
     /// Credential generation (one per /ice.json load); older ones are retired.
     gen: u32,
     deleted: bool,
-    paced: mpsc::Sender<(Vec<u8>, SocketAddr)>,
+    failed: bool,
+    /// Transports still to try if this one never gets a relay address.
+    rest: Vec<Target>,
+    user: String,
+    pass: String,
+}
+
+fn open(t: &Target, user: &str, pass: &str, ip: std::net::IpAddr) -> Option<(TurnClient, Io, SocketAddr)> {
+    let config = TurnConfig::new(TurnCredentials::new(user, pass)); // relayed transport: UDP
+    if t.kind == Kind::Udp {
+        // Unspecified bind: the OS routes to any TURN (loopback in e2e, internet in real use).
+        let sock = match UdpSocket::bind("0.0.0.0:0").and_then(|u| u.set_nonblocking(true).map(|_| u)) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("TURN: UDP: {e}");
+                return None;
+            }
+        };
+        crate::net::big_buffers(&sock);
+        let local = SocketAddr::new(ip, sock.local_addr().ok()?.port());
+        let paced = sock.try_clone().map(|s| pacer(move |d, to| s.send_to(d, to).map(drop))).ok()?;
+        return Some((TurnClientUdp::allocate(local, t.addr, config).into(), Io::Udp { sock, paced }, local));
+    }
+    // ponytail: the stream connects on its thread, so the local port is unknown here; port 0 only
+    // labels the relay candidate's base (raddr), nothing is ever sent from it.
+    let local = SocketAddr::new(ip, 0);
+    let tls = if t.kind == Kind::Tls {
+        match native_tls::TlsConnector::new() {
+            Ok(c) => Some((c, t.host.clone())),
+            Err(e) => {
+                eprintln!("TURN: TLS: {e}");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    let (tx, rx) = stream(t.addr, tls);
+    // The server turns each TCP burst into UDP toward the viewer: pace it like a UDP socket.
+    let paced = {
+        let tx = tx.clone();
+        pacer(move |d, _| tx.send((d.to_vec(), Some(Instant::now()))).map_err(std::io::Error::other))
+    };
+    Some((TurnClientTcp::allocate(local, t.addr, config).into(), Io::Stream { tx, rx, paced }, local))
+}
+
+/// Thread owning a TCP (or TLS over TCP) connection to `addr`: bytes sent on the returned Sender
+/// are written, bytes read come out of the Receiver. Ends, dropping its Sender, when it fails.
+fn stream(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>) -> (Sender<Frame>, Receiver<Vec<u8>>) {
+    let (out_tx, out_rx) = mpsc::channel::<Frame>();
+    let (in_tx, in_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let kind = if tls.is_some() { "TLS" } else { "TCP" };
+        if let Err(e) = pump(addr, tls, out_rx, in_tx) {
+            eprintln!("TURN: {kind} {addr}: {e}");
+        }
+    });
+    (out_tx, in_rx)
+}
+
+trait Duplex: Read + Write {}
+impl<T: Read + Write> Duplex for T {}
+
+fn pump(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>, rx: Receiver<Frame>, tx: Sender<Vec<u8>>) -> std::io::Result<()> {
+    let tcp = TcpStream::connect_timeout(&addr, ALLOC_TIMEOUT)?;
+    tcp.set_nodelay(true)?;
+    let ctl = tcp.try_clone()?; // same socket: toggles blocking under the TLS stream
+    let mut s: Box<dyn Duplex> = match tls {
+        Some((c, host)) => Box::new(c.connect(&host, tcp).map_err(std::io::Error::other)?),
+        None => Box::new(tcp),
+    };
+    // One thread does both directions (a TLS stream cannot be split): blocking writes, then a
+    // non-blocking read. ponytail: sleeps 1 ms when idle; an IOCP/mio loop if it ever matters.
+    let mut buf = vec![0u8; 65536];
+    let mut blocking = true;
+    loop {
+        let mut idle = true;
+        loop {
+            match rx.try_recv() {
+                Ok((_, Some(t))) if t.elapsed() > STALE => {}
+                Ok((d, _)) => {
+                    if !blocking {
+                        ctl.set_nonblocking(false)?;
+                        blocking = true;
+                    }
+                    s.write_all(&d)?;
+                    idle = false;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        if !idle {
+            s.flush()?;
+        }
+        if blocking {
+            ctl.set_nonblocking(true)?;
+            blocking = false;
+        }
+        match s.read(&mut buf) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                idle = false;
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        if idle {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 /// Token bucket sender; ends when the allocation (its Sender) is dropped.
 /// ponytail: unbounded queue, fine while PACE_BPS is far above the stream; bound it (drop
 /// oldest) if bitrates near PACE_BPS ever appear.
-fn pacer(sock: UdpSocket) -> mpsc::Sender<(Vec<u8>, SocketAddr)> {
+fn pacer(mut send: impl FnMut(&[u8], SocketAddr) -> std::io::Result<()> + Send + 'static) -> Sender<(Vec<u8>, SocketAddr)> {
     let (tx, rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>();
     std::thread::spawn(move || {
         let (mut tokens, mut filled) = (PACE_BURST, Instant::now());
@@ -141,7 +311,7 @@ fn pacer(sock: UdpSocket) -> mpsc::Sender<(Vec<u8>, SocketAddr)> {
                 tokens = (tokens + now.duration_since(filled).as_secs_f64() * PACE_BPS).min(PACE_BURST);
                 filled = now;
                 if tokens >= data.len() as f64 {
-                    match sock.send_to(&data, to) {
+                    match send(&data, to) {
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         _ => break, // ponytail: other send errors drop the datagram, as on the host socket
                     }
@@ -158,6 +328,18 @@ impl Alloc {
     fn relay(&self) -> Option<SocketAddr> {
         self.client.relayed_addresses().map(|(_, a)| a).next()
     }
+
+    fn new(t: &Target, rest: Vec<Target>, user: String, pass: String, gen: u32, ip: std::net::IpAddr) -> Option<Alloc> {
+        let (client, io, local) = open(t, &user, &pass, ip)?;
+        let now = Instant::now();
+        Some(Alloc { client, io, kind: t.kind, local, used: now, born: now, gen, deleted: false, failed: false, rest, user, pass })
+    }
+
+    fn transmit(&self, data: Vec<u8>, to: SocketAddr) {
+        match &self.io {
+            Io::Udp { paced, .. } | Io::Stream { paced, .. } => drop(paced.send((data, to))),
+        }
+    }
 }
 
 pub struct Relays {
@@ -168,11 +350,12 @@ pub struct Relays {
     pub sent: u64,
     pub recvd: u64,
     pub no_perm: u64,
+    queue: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
 }
 
 impl Relays {
     pub fn new() -> Relays {
-        Relays { list: vec![], base: Instant::now(), gen: 0, sent: 0, recvd: 0, no_perm: 0 }
+        Relays { list: vec![], base: Instant::now(), gen: 0, sent: 0, recvd: 0, no_perm: 0, queue: VecDeque::new() }
     }
 
     fn now(&self) -> turn_client_proto::stun::Instant {
@@ -184,24 +367,22 @@ impl Relays {
     /// are moved by main.rs (Peer::renew) and it is deleted once idle (tick).
     pub fn add(&mut self, servers: Vec<Server>) {
         self.gen += 1;
-        let ip: std::net::IpAddr = crate::net::local_ip().parse().unwrap_or([127, 0, 0, 1].into());
         for s in servers {
-            // Unspecified bind: the OS routes to any TURN (loopback in e2e, internet in real use).
-            let sock = match UdpSocket::bind("0.0.0.0:0").and_then(|u| u.set_nonblocking(true).map(|_| u)) {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("TURN: UDP: {e}");
-                    continue;
-                }
-            };
-            crate::net::big_buffers(&sock);
-            let Ok(port) = sock.local_addr().map(|a| a.port()) else { continue };
-            let local = SocketAddr::new(ip, port);
-            let Ok(paced) = sock.try_clone().map(pacer) else { continue };
-            let client = TurnClientUdp::allocate(local, s.addr, TurnConfig::new(TurnCredentials::new(&s.user, &s.pass)));
-            self.list.push(Alloc { client, sock, local, used: Instant::now(), gen: self.gen, deleted: false, paced });
+            self.start(s.targets, s.user, s.pass, self.gen);
         }
         self.tick();
+    }
+
+    /// Allocate on the first target that opens; the others wait in `rest` for a failure.
+    fn start(&mut self, mut targets: Vec<Target>, user: String, pass: String, gen: u32) {
+        let ip: std::net::IpAddr = crate::net::local_ip().parse().unwrap_or([127, 0, 0, 1].into());
+        while !targets.is_empty() {
+            let t = targets.remove(0);
+            if let Some(a) = Alloc::new(&t, targets.clone(), user.clone(), pass.clone(), gen, ip) {
+                self.list.push(a);
+                return;
+            }
+        }
     }
 
     /// Relay candidates of the newest allocations ready now.
@@ -215,16 +396,17 @@ impl Relays {
         v
     }
 
-    /// Send `data` through the allocation whose relay address is `from`. false: not a relay.
-    pub fn send(&mut self, from: SocketAddr, to: SocketAddr, data: &[u8]) -> bool {
+    /// Send `data` through the allocation whose relay address is `from`; its transport to the
+    /// TURN server, or None: not a relay.
+    pub fn send(&mut self, from: SocketAddr, to: SocketAddr, data: &[u8]) -> Option<Kind> {
         let now = self.now();
-        let Some(a) = self.list.iter_mut().find(|a| a.relay() == Some(from)) else { return false };
+        let a = self.list.iter_mut().find(|a| a.relay() == Some(from))?;
         a.used = Instant::now();
         match a.client.send_to(UDP, to, data, now) {
             Ok(Some(t)) => {
                 let t = t.build();
                 self.sent += 1;
-                let _ = a.paced.send((t.data, t.to));
+                a.transmit(t.data, t.to);
             }
             // ponytail: the packet that finds no permission is dropped; ICE retransmits its checks.
             // Send indications only, no ChannelBind (4 bytes less per packet).
@@ -234,23 +416,53 @@ impl Relays {
             }
             _ => {}
         }
-        true
+        Some(a.kind)
     }
 
     /// Next datagram from a peer through a relay: (peer, relay address, data).
     pub fn recv(&mut self) -> Option<(SocketAddr, SocketAddr, Vec<u8>)> {
+        if let Some(d) = self.queue.pop_front() {
+            return Some(d);
+        }
         let now = self.now();
         let mut buf = [0u8; 2048];
+        let (queue, recvd) = (&mut self.queue, &mut self.recvd);
         for a in &mut self.list {
-            while let Ok((n, from)) = a.sock.recv_from(&mut buf) {
-                if let TurnRecvRet::PeerData(d) = a.client.recv(Transmit::new(&buf[..n], UDP, from, a.local), now) {
-                    let relay = a.client.relayed_addresses().map(|(_, r)| r).next()?;
-                    self.recvd += 1;
-                    return Some((d.peer, relay, d.data().to_vec()));
+            let (relay, remote) = (a.relay(), a.client.remote_addr());
+            let mut got = |d: &[u8], peer| {
+                if let Some(relay) = relay {
+                    *recvd += 1;
+                    queue.push_back((peer, relay, d.to_vec()));
                 }
+            };
+            match &a.io {
+                Io::Udp { sock, .. } => {
+                    while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                        if let TurnRecvRet::PeerData(d) = a.client.recv(Transmit::new(&buf[..n], UDP, from, a.local), now) {
+                            got(d.data(), d.peer);
+                        }
+                    }
+                }
+                Io::Stream { rx, .. } => loop {
+                    // A chunk may hold several TURN frames, or part of one: the client buffers them.
+                    let chunk = match rx.try_recv() {
+                        Ok(c) => c,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            a.failed = true;
+                            break;
+                        }
+                    };
+                    if let TurnRecvRet::PeerData(d) = a.client.recv(Transmit::new(chunk.as_slice(), TransportType::Tcp, remote, a.local), now) {
+                        got(d.data(), d.peer);
+                    }
+                    while let Some(d) = a.client.poll_recv(now) {
+                        got(d.data(), d.peer);
+                    }
+                },
             }
         }
-        None
+        queue.pop_front()
     }
 
     /// Drive refreshes and retransmits; logs allocation results; forgets closed allocations.
@@ -258,6 +470,7 @@ impl Relays {
         let now = self.now();
         let base = self.base;
         let gen = self.gen;
+        let mut next = vec![];
         self.list.retain_mut(|a| {
             if a.gen < gen && !a.deleted && a.used.elapsed() >= IDLE {
                 // REFRESH lifetime 0: the server frees the relay port now.
@@ -269,17 +482,38 @@ impl Relays {
             }
             let open = !matches!(a.client.poll(now), TurnPollRet::Closed);
             while let Some(t) = a.client.poll_transmit(now) {
-                let _ = a.sock.send_to(&t.data, t.to);
+                match &a.io {
+                    Io::Udp { sock, .. } => drop(sock.send_to(&t.data, t.to)),
+                    Io::Stream { tx, .. } => drop(tx.send((t.data.to_vec(), None))),
+                }
             }
+            let remote = a.client.remote_addr();
             while let Some(e) = a.client.poll_event() {
                 match e {
-                    TurnEvent::AllocationCreated(_, relay) => eprintln!("TURN: relay {relay} via {}", a.client.remote_addr()),
-                    TurnEvent::AllocationCreateFailed(_) => eprintln!("TURN: {} recusou a alocação", a.client.remote_addr()),
+                    TurnEvent::AllocationCreated(_, relay) => eprintln!("TURN: relay {relay} via {remote} ({})", a.kind.name()),
+                    TurnEvent::AllocationCreateFailed(_) => {
+                        eprintln!("TURN: {remote} ({}) recusou a alocação", a.kind.name());
+                        a.failed = true;
+                    }
                     e => eprintln!("TURN: {:.1}s {e:?}", base.elapsed().as_secs_f64()),
                 }
             }
-            open
+            // Never got a relay: fall back to the next transport (UDP, TCP, TLS).
+            if a.relay().is_none() && (a.failed || !open || a.born.elapsed() >= ALLOC_TIMEOUT) {
+                match a.rest.first() {
+                    Some(t) => {
+                        eprintln!("TURN: {remote} ({}) sem alocação; tentando {} {}", a.kind.name(), t.kind.name(), t.addr);
+                        next.push((std::mem::take(&mut a.rest), std::mem::take(&mut a.user), std::mem::take(&mut a.pass), a.gen));
+                    }
+                    None => eprintln!("TURN: {remote} ({}) sem alocação; desistindo", a.kind.name()),
+                }
+                return false;
+            }
+            open && !a.failed
         });
+        for (targets, user, pass, gen) in next {
+            self.start(targets, user, pass, gen);
+        }
     }
 }
 
@@ -297,7 +531,18 @@ mod tests {
             {"urls": "turn:c.example"}
         ]});
         let got = turn_urls(&ice);
-        assert_eq!(got, vec![("a.example:3478".into(), "u".into(), "p".into()), ("b.example:3478".into(), "u2".into(), "p2".into())]);
+        let row = |k, h: &str, u: &str, p: &str| (k, h.to_string(), u.to_string(), p.to_string());
+        assert_eq!(
+            got,
+            vec![
+                row(Kind::Udp, "a.example:3478", "u", "p"),
+                row(Kind::Tcp, "a.example:80", "u", "p"),
+                row(Kind::Tls, "a.example:443", "u", "p"),
+                row(Kind::Udp, "b.example:3478", "u2", "p2"),
+            ]
+        );
+        let tls = json!({"iceServers": [{"urls": "turns:t.example", "username": "u", "credential": "p"}]});
+        assert_eq!(turn_urls(&tls)[0].1, "t.example:5349");
         assert!(turn_urls(&json!({})).is_empty());
     }
 
@@ -305,5 +550,28 @@ mod tests {
     fn relay_candidate() {
         let c = Candidate::relayed("127.0.0.1:50000".parse().unwrap(), "127.0.0.1:4000".parse().unwrap(), "udp").unwrap();
         assert!(c.to_sdp_string().contains("typ relay"));
+    }
+
+    /// The TCP/TLS pump round-trips bytes through TLS with a self-signed certificate.
+    /// ponytail: unit test only; a TURN-over-TLS e2e needs a TLS TURN server whose certificate the
+    /// app trusts (pion turn/v4 examples/turn-server/tls plus a test CA), add if TLS breaks in the field.
+    #[test]
+    fn tls_pump() {
+        // Test-only self-signed RSA pair (SChannel's from_pkcs8 takes RSA keys only).
+        let id = native_tls::Identity::from_pkcs8(include_bytes!("testdata/localhost.crt"), include_bytes!("testdata/localhost.key")).unwrap();
+        let acceptor = native_tls::TlsAcceptor::new(id).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut s = acceptor.accept(listener.accept().unwrap().0).unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).unwrap();
+            s.write_all(&buf[..n]).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let c = native_tls::TlsConnector::builder().danger_accept_invalid_certs(true).build().unwrap();
+        let (tx, rx) = stream(addr, Some((c, "localhost".into())));
+        tx.send((b"allocate".to_vec(), None)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), b"allocate");
     }
 }

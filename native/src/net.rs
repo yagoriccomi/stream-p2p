@@ -68,6 +68,8 @@ pub struct Peer {
     pub tries: u32,
     /// Relay candidates given to this viewer.
     pub relays: Vec<Candidate>,
+    /// Route of the media once connected: None direct, Some(transport to the TURN server).
+    pub via: Option<Option<crate::turn::Kind>>,
 }
 
 pub enum Answer {
@@ -99,7 +101,7 @@ impl Peer {
         let (offer, pending) = api.apply().expect("offer with media");
         let nid = nid();
         let data = json!({"sdp": {"type": "offer", "sdp": offer.to_sdp_string()}, "nid": nid});
-        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, relays: relays.to_vec() };
+        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, relays: relays.to_vec(), via: None };
         (peer, data)
     }
 
