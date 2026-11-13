@@ -41,6 +41,7 @@ const DEFAULT_KBPS: u32 = 8000; // server/topology.js MODES['1080p60']
 const KEY_MIN_GAP: Duration = Duration::from_millis(500);
 /// Recreates of the same encoder before falling back: other format to H.264, then GPU to software [ADR §2.9].
 const FALLBACK_AFTER: u64 = 3;
+const NO_GPU: &str = "Sua placa de vídeo não codifica vídeo. A transmissão vai usar mais processador. Dica: baixe a resolução ou o fps.";
 
 struct Args {
     server: String,
@@ -156,15 +157,14 @@ fn d3d() -> (ID3D11Device, ID3D11DeviceContext) {
 /// Formats other than H.264 exist only on the GPU: if that MFT fails, H.264 takes over.
 /// Err only when even the software MFT does not open: the caller decides (exit at start, retry later).
 fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bps: u32) -> windows::core::Result<Encoder> {
-    let no_hw = std::env::var("SP2P_TEST_NO_HW").is_ok();
     if codec != Codec::H264 {
-        match Encoder::new(device, ctx, w, h, codec, false, profile, bps, false) {
+        match Encoder::new(device, ctx, w, h, codec, false, profile, bps) {
             Ok(e) => return Ok(e),
             Err(e) => eprintln!("aviso: este PC não codifica {} ({e}); usando H.264", codec.label()),
         }
     }
     if !software {
-        match Encoder::new(device, ctx, w, h, Codec::H264, false, profile, bps, no_hw) {
+        match Encoder::new(device, ctx, w, h, Codec::H264, false, profile, bps) {
             Ok(e) => return Ok(e),
             Err(e) => eprintln!("aviso: Sua placa de vídeo não codifica vídeo ({e}). A transmissão vai usar mais processador (MFT H.264 de software)."),
         }
@@ -172,7 +172,7 @@ fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32
     if std::env::var("SP2P_TEST_SW_FAIL").is_ok() {
         return Err(windows::core::Error::new(E_UNEXPECTED, "falha injetada no MFT de software (teste)"));
     }
-    Encoder::new(device, ctx, w, h, Codec::H264, true, profile, bps, false)
+    Encoder::new(device, ctx, w, h, Codec::H264, true, profile, bps)
 }
 
 /// Encoder did not reopen: warn and schedule the next try. Backoff 1 s doubling to 30 s.
@@ -251,6 +251,8 @@ fn main() {
     if let Some(n) = &notice {
         eprintln!("aviso: {n}");
     }
+    // Plan B by necessity (not --encoder software): the window warns after the invite [ADR §2.9].
+    let no_gpu = enc.software && !args.software;
     eprintln!("codificador: {} {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.codec.label(), enc.name, args.kbps, profile.level_id());
     let mut audio = audio::Audio::new(&args.audio);
 
@@ -336,6 +338,10 @@ fn main() {
                     if first {
                         if let Some(c) = &code {
                             println!("Convite: {}", ws::invite(&args.server, c));
+                            if no_gpu {
+                                // ponytail: hint only, no button; the presenter is fixed at 1080p60. Add a shortcut when the window picks the mode.
+                                println!("Aviso: {NO_GPU}");
+                            }
                             let _ = std::io::stdout().flush();
                         }
                     }
@@ -717,10 +723,14 @@ mod tests {
         assert!(args(&["--server", "http://x", "--render", "gdi"]).is_err());
     }
 
+    /// Tests that set process-wide env vars run one at a time.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Recovery never exits [ADR §2.9]: with even the software MFT failing, `make_encoder` is Err
     /// and the backoff grows 1, 2, 4 ... 30 s.
     #[test]
     fn software_mft_failure_is_err_with_backoff() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let (device, ctx) = d3d();
         std::env::set_var("SP2P_TEST_SW_FAIL", "1");
         let r = make_encoder(&device, &ctx, 640, 360, Codec::H264, true, Profile::ConstrainedBaseline, 2_000_000);
@@ -736,13 +746,31 @@ mod tests {
         assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30]);
     }
 
+    /// No GPU encoder (simulated): only H.264 is offered and the software MFT takes over [ADR §2.9].
+    /// ponytail: process-wide env var; a parallel test then sees no GPU too (the 0x8000FFFF test
+    /// skips itself). Run with --test-threads=1 if a hardware-only test is added.
+    #[test]
+    fn no_hw_encoder_picks_software_h264() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SP2P_NO_HW_ENCODER", "1");
+        let probed = encode::probe();
+        let (device, ctx) = d3d();
+        let enc = make_encoder(&device, &ctx, 640, 360, Codec::H265, false, Profile::ConstrainedBaseline, 2_000_000);
+        std::env::remove_var("SP2P_NO_HW_ENCODER");
+        assert_eq!(probed, vec![(Codec::H264, "software".to_string())]);
+        let enc = enc.unwrap();
+        assert_eq!((enc.codec, enc.software), (Codec::H264, true));
+    }
+
     /// Cause of the MFT's 0x8000FFFF [ADR §2.9]: ProcessOutput on the async MFT without a pending
     /// HaveOutput event. The MFT keeps working afterwards (so one error only drops the frame).
     #[test]
     fn take_without_pending_output_is_e_unexpected() {
         use windows::Win32::Media::MediaFoundation::{METransformHaveOutput, METransformNeedInput};
         let (device, ctx) = d3d();
-        let mut enc = Encoder::new(&device, &ctx, 640, 360, Codec::H264, false, Profile::ConstrainedBaseline, 2_000_000, false).unwrap();
+        let Ok(mut enc) = Encoder::new(&device, &ctx, 640, 360, Codec::H264, false, Profile::ConstrainedBaseline, 2_000_000) else {
+            return; // no GPU MFT (or SP2P_NO_HW_ENCODER from the test beside this one)
+        };
         if enc.sync() {
             return; // no GPU MFT here: the sync software MFT answers NEED_MORE_INPUT instead
         }
