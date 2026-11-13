@@ -1,0 +1,46 @@
+{
+  "at": "2026-11-13T21:31:39.083Z",
+  "browser": "msedge.exe",
+  "steps": [
+    {
+      "name": "chat nativo → web",
+      "ok": true,
+      "ms": 525
+    },
+    {
+      "name": "chat web → nativo",
+      "ok": true,
+      "ms": 759
+    },
+    {
+      "name": "apelido do nativo",
+      "ok": true,
+      "ms": 166
+    },
+    {
+      "name": "apelido da web",
+      "ok": true,
+      "ms": 438
+    },
+    {
+      "name": "passar a vez",
+      "ok": true,
+      "ms": 230
+    },
+    {
+      "name": "silenciar para todos",
+      "ok": true,
+      "ms": 602
+    },
+    {
+      "name": "remover",
+      "ok": true,
+      "ms": 251
+    },
+    {
+      "name": "bloquear",
+      "ok": true,
+      "ms": 2994
+    }
+  ]
+}
