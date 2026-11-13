@@ -1,0 +1,82 @@
+{
+  "at": "2026-11-13T22:45:56.880Z",
+  "measureMs": 10000,
+  "limits": {
+    "hopMs": 15,
+    "extraRamMB": 10,
+    "recoverS": 20
+  },
+  "steady": {
+    "relay": {
+      "fps": 60,
+      "latencyMs": {
+        "median": 48,
+        "p95": 58,
+        "samples": 151,
+        "vsyncMiss": 0
+      },
+      "childPlis": 0,
+      "childRttMs": [
+        2,
+        1
+      ],
+      "children": 2,
+      "connected": 2,
+      "fwdMsMax": 1.6796,
+      "fwdMsP50": 0,
+      "fwdMsP95": 1,
+      "packets": 20124
+    },
+    "nativeChild": {
+      "fps": 59.9,
+      "res": "1920x1080",
+      "latencyMs": {
+        "median": 37,
+        "p95": 42,
+        "samples": 196,
+        "vsyncMiss": 0
+      },
+      "freezes": 0
+    },
+    "chrome": {
+      "parentIsRelay": true,
+      "fps": 60.6,
+      "res": "1920x1080",
+      "rttMs": 2,
+      "clockMs": {
+        "p50": 43,
+        "p95": 53
+      }
+    },
+    "hopMs": 2,
+    "ram": {
+      "before": 92.9,
+      "after": 97.6,
+      "extra": 4.7
+    }
+  },
+  "reconnect": {
+    "nativeChildRestartS": 0.6,
+    "chromeAfterRelayDiesS": 0.9,
+    "nativeChildAfterRelayDiesS": 0.9,
+    "conflicts": []
+  },
+  "log": [
+    "1.0 pai: espectador a5b9a0: oferta enviada",
+    "1.0 pai: espectador a5b9a0: conectado",
+    "22.0 teste: relay morto",
+    "22.1 pai: espectador 6592e7: oferta enviada",
+    "22.1 pai: espectador 6592e7: conectado",
+    "1.0 relay: assistindo: pai b9af76, buffer ",
+    "5.6 relay: repasse: oferta para 6592e7",
+    "6.1 relay: repasse: 6592e7 conectado",
+    "6.5 relay: repasse: oferta para 2d6c05",
+    "6.5 relay: repasse: 2d6c05 conectado",
+    "21.7 relay: repasse: oferta para a0128b",
+    "21.7 relay: repasse: a0128b conectado",
+    "6.4 filho: assistindo: pai a5b9a0, buffer 0 ms",
+    "21.7 filho2: assistindo: pai a5b9a0, buffer 10 ms",
+    "22.1 filho2: assistindo: pai 6592e7, buffer "
+  ],
+  "failures": []
+}
