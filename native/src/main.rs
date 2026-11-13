@@ -6,6 +6,8 @@
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //! stderr: the log (catalog §2.9 plan-B messages included).
+//!   {"cmd":"voice","mic"?,"ptt"?,"pttDown"?,"deaf"?,"volume"?:{"id","v"}} (slice 6, voice.rs)
+//! --voice mic|tone|off: the session voice mesh (default mic); --voice-aec off: Raw mic, no AEC/NS.
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
 //! headless as a child process, so the 1a path is what streams.
 mod audio;
@@ -15,6 +17,7 @@ mod msvc_shim;
 mod net;
 mod sysaudio;
 mod ui;
+mod voice;
 mod ws;
 
 use std::collections::HashMap;
@@ -56,12 +59,14 @@ struct Args {
     bench: Option<u64>,
     // Filho da janela: stdin fechado = pai morreu (inclusive à força), então encerra.
     exit_on_eof: bool,
+    voice: String,
+    voice_aec: bool,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
+const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--voice mic|tone|off] [--voice-aec on|off]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, voice: "mic".into(), voice_aec: true };
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{k} precisa de um valor\n{USAGE}"));
         match k.as_str() {
@@ -78,6 +83,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--synth" => a.synth = true,
             "--exit-on-stdin-eof" => a.exit_on_eof = true,
             "--audio" => a.audio = val()?.to_string(),
+            "--voice" => a.voice = val()?,
+            "--voice-aec" => a.voice_aec = val()? != "off",
             "--profile" => {
                 let v = val()?;
                 a.profile = Profile::parse(&v).ok_or_else(|| format!("--profile inválido: {v}"))?
@@ -91,6 +98,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if a.server.is_empty() {
         return Err(USAGE.into());
+    }
+    if !["mic", "tone", "off"].contains(&a.voice.as_str()) {
+        return Err(format!("--voice inválido: {}", a.voice));
     }
     if !["system", "tone", "off"].contains(&a.audio.as_str()) {
         return Err(format!("--audio inválido: {}", a.audio));
@@ -211,6 +221,7 @@ fn main() {
     let mut enc = make_encoder(&device, &ctx, w, h, args.software, profile, args.kbps * 1000);
     eprintln!("codificador: {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.name, args.kbps, profile.level_id());
     let mut audio = audio::Audio::new(&args.audio);
+    let mut vc = voice::Voice::new(&args.voice, args.voice_aec);
 
     let sock = net::bind().unwrap_or_else(|e| {
         eprintln!("erro: UDP: {e}");
@@ -277,6 +288,7 @@ fn main() {
                     eprintln!("servidor: conexão caiu ({}); tentando de novo", m["reason"].as_str().unwrap_or("?"));
                     start_sent = false;
                     peers.clear();
+                    vc.clear();
                 }
                 "hello" => {
                     me = m["id"].as_str().unwrap_or_default().to_string();
@@ -289,7 +301,10 @@ fn main() {
                     let s = &m["session"];
                     let first = code.is_none();
                     code = s["code"].as_str().map(String::from).or(code);
+                    let ids: Vec<String> = s["members"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+                    vc.sync(&me, &ids, addr, &signaling);
                     if first {
+                        signaling.send(json!({"type": "mic", "on": vc.mic}));
                         if let Some(c) = &code {
                             println!("Convite: {}", ws::invite(&args.server, c));
                             let _ = std::io::stdout().flush();
@@ -337,6 +352,13 @@ fn main() {
                         live.push(json!({"event": "fallback", "from": format!("{:06x}", was.level_id()), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
                     }
                 }
+                "vsignal" => vc.signal(m["from"].as_str().unwrap_or_default(), &m["data"], addr, &signaling),
+                "peerLeft" => vc.drop_peer(m["id"].as_str().unwrap_or_default()),
+                "forceMute" => {
+                    vc.mic = false;
+                    signaling.send(json!({"type": "mic", "on": false}));
+                    eprintln!("voz: {} silenciou seu microfone para todos", m["by"].as_str().unwrap_or("?"));
+                }
                 "streamEnded" => peers.clear(),
                 "ended" => {
                     eprintln!("sessão encerrada: {}", m["reason"].as_str().unwrap_or_default());
@@ -358,7 +380,7 @@ fn main() {
                     "skipped": match &source { Source::Screen(s) => s.skipped, _ => 0 },
                     "encodeMsAvg": if c.encoded > 0 { c.enc_ms / c.encoded as f64 } else { 0.0 },
                     "peers": peers.len(), "connected": peers.values().filter(|p| p.connected).count(),
-                    "audioSamples": audio.samples, "code": code, "live": live,
+                    "audioSamples": audio.samples, "code": code, "live": live, "me": me, "voice": vc.stats(),
                 }})),
                 "bitrate" => {
                     let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
@@ -369,6 +391,13 @@ fn main() {
                     live.push(json!({"cmd": "bitrate", "kbps": kbps, "ok": r.is_ok(), "error": r.err(), "applyMs": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
                 }
                 "fault" => inject += v["n"].as_u64().unwrap_or(1) as u32,
+                "voice" => {
+                    let was = vc.mic;
+                    vc.command(&v);
+                    if vc.mic != was {
+                        signaling.send(json!({"type": "mic", "on": vc.mic}));
+                    }
+                }
                 _ => {}
             }
         }
@@ -507,6 +536,8 @@ fn main() {
             }
         }
 
+        busy |= vc.tick(now);
+
         // ── srcStats: what leaves the presenter (web/app.js sends it too) ──
         if src_stats_at.elapsed() >= Duration::from_secs(2) && !peers.is_empty() {
             let secs = src_stats_at.elapsed().as_secs_f64();
@@ -552,6 +583,8 @@ fn main() {
                 let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source: from, destination: addr, contents });
                 if let Some(p) = peers.values_mut().find(|p| p.rtc.accepts(&input)) {
                     let _ = p.rtc.handle_input(input);
+                } else {
+                    vc.accepts(input);
                 }
             }
         }
@@ -562,6 +595,8 @@ fn main() {
             }
             drain(p, &mut want_key);
         }
+        vc.poll(&sock, now, busy, timeout);
+        vc.retry(now, addr, &signaling);
 
         // ── re-offer to viewers that never connected or dropped (web/stream.js recover) ──
         let retry: Vec<String> = peers.values().filter(|p| p.needs_retry(now)).map(|p| p.id.clone()).collect();
