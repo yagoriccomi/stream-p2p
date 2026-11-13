@@ -1,0 +1,33 @@
+{
+  "at": "2026-11-13T21:01:29.957Z",
+  "browser": "msedge.exe",
+  "open": {
+    "webRecvRms": 0.20327177834368526,
+    "nativeRecvRms": 0.09017844549218754,
+    "nativePackets": 151,
+    "webPackets": 150
+  },
+  "ptt": {
+    "releasedWebRms": 0,
+    "releasedSentPackets": 0,
+    "heldWebRms": 0.20358373882946776,
+    "heldSentPackets": 150
+  },
+  "echo": {
+    "on": {
+      "sentRms": 0,
+      "recvRms": 0.09054960083426637,
+      "aecControl": false,
+      "noMic": false
+    },
+    "off": {
+      "sentRms": 0,
+      "recvRms": 0.09137382633663135,
+      "aecControl": false,
+      "noMic": false
+    },
+    "reductionDb": 0,
+    "verdict": "AEC sem efeito medido (confira o alto-falante/volume)"
+  },
+  "fails": []
+}
