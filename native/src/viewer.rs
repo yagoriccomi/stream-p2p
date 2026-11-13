@@ -4,8 +4,9 @@
 //! RTCP Sender Reports. Latency is read from the bench clock in the picture up to the vsync
 //! (GetFrameStatistics). `{"cmd":"stats"}` on stdin prints the window's numbers and resets them.
 //! Slice 3, relay: children the server hangs on us get the parent's RTP as it arrives, payload,
-//! sequence numbers and timestamps intact (str0m RTP mode, ported from e2e/bench/native), before
-//! our own jitter buffer and decoder. Their keyframe requests go up at most every 500 ms.
+//! sequence numbers and timestamps intact (str0m RTP mode, ported from e2e/bench/native), as they
+//! leave a packet buffer of our own jitterMs (the server sizes the children's buffers on that),
+//! never waiting on our decoder. Their keyframe requests go up at most every 500 ms.
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -316,6 +317,17 @@ struct Au {
     contiguous: bool,
 }
 
+/// An RTP packet waiting in the relay buffer.
+struct Fwd {
+    pt: u8,
+    seq: SeqNo,
+    rtp: u32,
+    marker: bool,
+    ext: str0m::rtp::ExtensionValues,
+    data: Arc<[u8]>,
+    at: Instant, // read off the socket
+}
+
 struct Up {
     rtc: Rtc,
     from: String,
@@ -347,7 +359,7 @@ struct Stats {
 
 fn pct(v: &mut [f64], p: usize) -> Option<f64> {
     v.sort_by(f64::total_cmp);
-    (!v.is_empty()).then(|| v[(v.len() * p / 100).min(v.len() - 1)].round())
+    (!v.is_empty()).then(|| (v[(v.len() * p / 100).min(v.len() - 1)] * 10.0).round() / 10.0)
 }
 
 pub fn run(server: &str, code: &str, name: &str) {
@@ -422,6 +434,7 @@ pub fn run(server: &str, code: &str, name: &str) {
     let mut kids: HashMap<String, Peer> = HashMap::new();
     let mut kid_key = false; // a child asked for a keyframe
     let mut kid_rtt: HashMap<String, f64> = HashMap::new();
+    let mut fwd: [Jitter<Fwd>; 2] = [Jitter::new(), Jitter::new()]; // relay buffer (video, audio)
 
     loop {
         if !screen.pump() {
@@ -507,12 +520,14 @@ pub fn run(server: &str, code: &str, name: &str) {
             }
         }
 
-        // ── network ──
+        // ── network: one datagram at a time, so each forwarded packet keeps its own arrival ──
+        loop {
+        let got = sock.recv_from(&mut buf);
         let now = Instant::now();
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+        if let Ok((n, from)) = got {
             busy = true;
             let Ok(contents) = buf[..n].try_into() else { continue };
-            let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source: from, destination: addr, contents });
+            let input = Input::Receive(now, Receive { proto: Protocol::Udp, source: from, destination: addr, contents });
             if let Some(u) = up.as_mut().filter(|u| u.rtc.accepts(&input)) {
                 rx_n += 1;
                 if loss == 0 || rx_n % loss != 0 {
@@ -523,7 +538,9 @@ pub fn run(server: &str, code: &str, name: &str) {
             }
         }
         if let Some(u) = up.as_mut() {
-            let _ = u.rtc.handle_input(Input::Timeout(Instant::now()));
+            if got.is_err() {
+                let _ = u.rtc.handle_input(Input::Timeout(now));
+            }
             loop {
                 match u.rtc.poll_output() {
                     Ok(Output::Timeout(_)) => break,
@@ -559,17 +576,10 @@ pub fn run(server: &str, code: &str, name: &str) {
                         if kids.is_empty() {
                             continue;
                         }
-                        let payload: Arc<[u8]> = data.into();
-                        for c in kids.values_mut().filter(|c| c.connected) {
-                            let m = if i == 0 { c.video } else { c.audio };
-                            if let Some(tx) = c.rtc.direct_api().stream_tx_by_mid(m, None) {
-                                tx.write_rtp(RtpWrite::new(pt.into(), seq, h.timestamp, now, payload.clone()).marker(h.marker).ext_vals(h.ext_vals.clone()).nackable(true));
-                                st.fwd_pkts += 1;
-                            }
-                        }
-                        if st.fwd_ms.len() < 100_000 {
-                            st.fwd_ms.push(now.elapsed().as_secs_f64() * 1000.0); // receive pass start to write
-                        }
+                        // Held for our own buffer, like the web relay forwards what it plays: the
+                        // server sizes the children's buffers on that (server/topology.js).
+                        let clock = if i == 0 { 90_000.0 } else { 48_000.0 };
+                        fwd[i].push(secs(now), h.timestamp as f64 / clock, jitter_ms / 1000.0, Fwd { pt, seq, rtp: h.timestamp, marker: h.marker, ext: h.ext_vals, data: data.into(), at: now });
                     }
                     Ok(Output::Event(Event::MediaData(d))) => {
                         let sr = d.last_sender_info.map(|s| (s.ntp_time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(), s.rtp_time.numer()));
@@ -591,6 +601,32 @@ pub fn run(server: &str, code: &str, name: &str) {
                     }
                 }
             }
+        }
+        if got.is_err() {
+            break;
+        }
+        }
+        // ── relay: packets due out of our buffer go to every connected child ──
+        let now = Instant::now();
+        for (i, q) in fwd.iter_mut().enumerate() {
+            loop {
+                let late = q.late(secs(now));
+                let Some(p) = q.pop(secs(now)) else { break };
+                for c in kids.values_mut().filter(|c| c.connected) {
+                    let m = if i == 0 { c.video } else { c.audio };
+                    if let Some(tx) = c.rtc.direct_api().stream_tx_by_mid(m, None) {
+                        tx.write_rtp(RtpWrite::new(p.pt.into(), p.seq, p.rtp, now, p.data.clone()).marker(p.marker).ext_vals(p.ext.clone()).nackable(true));
+                        st.fwd_pkts += 1;
+                    }
+                }
+                // Due (or arrived, if it came after its due time) to written: what the relay adds.
+                if st.fwd_ms.len() < 100_000 {
+                    st.fwd_ms.push(late.min(now.duration_since(p.at).as_secs_f64()) * 1000.0);
+                }
+            }
+        }
+        if kids.is_empty() {
+            fwd.iter_mut().for_each(Jitter::clear);
         }
         let tnow = Instant::now();
         for c in kids.values_mut() {
