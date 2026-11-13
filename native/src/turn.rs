@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,8 @@ const ALLOC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Media frames waiting this long for a TCP/TLS write are dropped, as a full UDP buffer would:
 /// without it a slow server (or busy machine) grows an unbounded backlog, seconds of latency.
 const STALE: Duration = Duration::from_millis(250);
+/// Datagrams dropped by STALE, all TCP/TLS allocations (stats "turn.stale").
+pub static STALE_DROPS: AtomicU64 = AtomicU64::new(0);
 /// One write to the TCP/TLS stream: a whole TURN frame, and when it was queued if it is media
 /// (droppable); None for TURN control messages, never dropped.
 type Frame = (Vec<u8>, Option<Instant>);
@@ -255,19 +258,30 @@ fn pump(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>, rx: R
     };
     // One thread does both directions (a TLS stream cannot be split): blocking writes, then a
     // non-blocking read. ponytail: sleeps 1 ms when idle; an IOCP/mio loop if it ever matters.
+    // A frame is dropped whole or written whole (write_all, or the connection dies), so the
+    // ChannelData/STUN framing never breaks; only datagrams are lost, as over UDP.
     let mut buf = vec![0u8; 65536];
     let mut blocking = true;
+    let (mut dropped, mut told) = (0u64, Instant::now());
     loop {
         let mut idle = true;
         loop {
             match rx.try_recv() {
-                Ok((_, Some(t))) if t.elapsed() > STALE => {}
+                Ok((_, Some(t))) if t.elapsed() > STALE => {
+                    dropped += 1;
+                    STALE_DROPS.fetch_add(1, Relaxed);
+                }
                 Ok((d, _)) => {
                     if !blocking {
                         ctl.set_nonblocking(false)?;
                         blocking = true;
                     }
+                    let w = Instant::now();
                     s.write_all(&d)?;
+                    // The server stopped reading (seen with pion starved of CPU): say when.
+                    if w.elapsed() > STALE {
+                        eprintln!("TURN: {addr} não leu por {} ms", w.elapsed().as_millis());
+                    }
                     idle = false;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -276,6 +290,10 @@ fn pump(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>, rx: R
         }
         if !idle {
             s.flush()?;
+        }
+        if dropped > 0 && told.elapsed() >= Duration::from_secs(1) {
+            eprintln!("TURN: {addr}: {dropped} pacotes descartados (fila > {} ms)", STALE.as_millis());
+            (dropped, told) = (0, Instant::now());
         }
         if blocking {
             ctl.set_nonblocking(true)?;

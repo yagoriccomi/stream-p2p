@@ -225,7 +225,9 @@ async function round(n) {
     }
     if (opt['relay-tcp'] && !log.join('').includes('servidor de apoio (TURN tcp)')) fail.push('sem aviso "servidor de apoio" via TURN TCP');
     if (opt['relay-tcp'] && !ns.relayed?.includes('tcp')) fail.push(`stats.relayed ${JSON.stringify(ns.relayed)}`);
-    if (opt['relay-tcp'] && steady.lost > 0) fail.push(`${steady.lost} pacotes perdidos sobre TCP`);
+    // Over TCP only the deliberate drop (queued > 250 ms, stats turn.stale, whole run) may lose packets.
+    if (opt['relay-tcp'] && steady.lost > (ns.turn?.stale ?? 0)) fail.push(`${steady.lost} pacotes perdidos sobre TCP, só ${ns.turn?.stale} descartados de propósito`);
+    if (opt['relay-tcp'] && firstFrameMs > 8000) fail.push(`primeiro quadro em ${firstFrameMs} ms (fallback para TCP demorou)`);
     // A still monitor only sends a repeat every 100 ms (capture.rs REPEAT): gaps say nothing there.
     if (!opt.screen && (steady.freezes > 0 || steady.maxFrameGap.maxGapMs > LIMITS.steadyGapMs)) fail.push(`regime: ${steady.freezes} congelamentos, maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
     if (!opt.screen) for (const l of live) if (l.viewer.maxGapMs > LIMITS.freezeMs) fail.push(`bitrate ${l.kbps}: congelou ${l.viewer.maxGapMs} ms`);

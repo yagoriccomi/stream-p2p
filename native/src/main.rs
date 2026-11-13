@@ -337,7 +337,7 @@ fn main() {
                     "encodeMsAvg": if c.encoded > 0 { c.enc_ms / c.encoded as f64 } else { 0.0 },
                     "peers": peers.len(), "connected": peers.values().filter(|p| p.connected).count(),
                     "audioSamples": audio.samples, "code": code, "live": live,
-                    "turn": {"sent": relays.sent, "recvd": relays.recvd, "noPerm": relays.no_perm},
+                    "turn": {"sent": relays.sent, "recvd": relays.recvd, "noPerm": relays.no_perm, "stale": turn::STALE_DROPS.load(std::sync::atomic::Ordering::Relaxed)},
                     // UI flag for the "servidor de apoio" notice: TURN transport per relayed viewer.
                     "relayed": peers.values().filter_map(|p| p.via.flatten()).map(|k| k.name()).collect::<Vec<_>>(), "hostSendErr": host_send_err,
                 }})),
@@ -577,7 +577,9 @@ fn main() {
                 signaling.send(json!({"type": "signal", "to": p.id, "data": data}));
             }
         }
-        let retry: Vec<String> = peers.values().filter(|p| p.needs_retry(now)).map(|p| p.id.clone()).collect();
+        // Not connected yet and a relay showed up after the offer (TURN fell back from UDP to
+        // TCP/TLS): offer again now instead of waiting out CONNECT_TIMEOUT.
+        let retry: Vec<String> = peers.values().filter(|p| p.needs_retry(now) || (!p.connected && p.stale(&fresh))).map(|p| p.id.clone()).collect();
         for id in retry {
             let tries = peers[&id].tries + 1;
             eprintln!("espectador {}: refazendo a conexão (tentativa {tries})", &id[..id.len().min(6)]);
