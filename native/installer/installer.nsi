@@ -1,6 +1,10 @@
 ; Slice 9: per-user pt-BR installer for the native app (no admin, no UAC), like the Tauri one.
 ; Build: native\installer\build.ps1. Silent: setup.exe /S [/SERVER=http://host:3000]
 Unicode true
+; Same manifest and version block as the Tauri template: without them Defender's ML flags
+; uninstall.exe as Trojan:Win32/Bearfoos.A!ml and quarantines it with the uninstall key.
+ManifestDPIAware true
+ManifestDPIAwareness PerMonitorV2
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 ; The Tauri hooks, unchanged: /SERVER= into server.txt and the streamp2p:// link under HKCU.
@@ -31,6 +35,8 @@ SetCompressor /SOLID lzma
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductName" "${NAME}"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "CompanyName" "Stream P2P"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "FileDescription" "Transmissão de tela P2P entre amigos"
 VIAddVersionKey /LANG=${LANG_PORTUGUESEBR} "LegalCopyright" "Stream P2P"
 
