@@ -197,4 +197,19 @@ mod tests {
         p.connected = true;
         assert!(!p.needs_retry(t + Duration::from_secs(60)), "connected and alive: keep");
     }
+
+    /// A dead connection is offered again 1, 2, 4, then 5 s (the cap) after the last offer.
+    #[test]
+    fn retry_backoff_1_2_4_5_s() {
+        let (mut p, _) = Peer::offer("v1", addr(), Profile::ConstrainedBaseline);
+        p.rtc.disconnect();
+        let t = p.offered_at;
+        assert!(p.needs_retry(t), "first try: at once");
+        for (tries, s) in [(1, 1), (2, 2), (3, 4), (4, 5), (9, 5)] {
+            p.tries = tries;
+            let wait = Duration::from_secs(s);
+            assert!(!p.needs_retry(t + wait - Duration::from_millis(1)), "try {tries}: before {s} s");
+            assert!(p.needs_retry(t + wait), "try {tries}: at {s} s");
+        }
+    }
 }
