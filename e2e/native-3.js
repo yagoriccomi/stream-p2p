@@ -1,7 +1,10 @@
-// E2E slice 3: native presenter (--synth, --upload 10 so it takes one direct viewer) → native relay
-// (--watch, forwards the RTP intact) → a headless Chrome/Edge child and a native child.
-// Per hop: the relay's forwarding time (packet received to written to the child, relay stats) plus
-// half the child's RTT. Extra RAM: relay working set with its children minus before they joined.
+// E2E slice 3: native presenter (--synth, --upload 20 so it takes two direct viewers) → native relay
+// (--watch, forwards the RTP intact) → a headless Chrome/Edge child and a native child; a second
+// native viewer hangs on the presenter directly, as the reference.
+// Per hop, from the bench clock: (child latency − its buffer) − (direct latency − its buffer) − the
+// relay's buffer (it forwards what leaves it, server/topology.js). Every term is measured the same
+// way at both ends, so socket queueing and the relay's loop count. Also printed: the relay's own
+// lateness (packet due out of its buffer to written to the child, sub-ms). Extra RAM: relay working set with its children minus before they joined.
 // Reconnection: the native child is killed and restarted with the same name (the server evicts the
 // ghost, no 409), then the relay is killed and the Chrome child must get video back.
 //   node e2e/native-3.js [--measure-ms 10000]
@@ -77,7 +80,7 @@ const PAGE_HOOKS = () => {
 const webStats = (page) => page.evaluate(async () => {
   const pc = window.__app?.video?.upstream;
   if (!pc) return null;
-  const r = { parent: window.__app.video.parentId };
+  const r = { parent: window.__app.video.parentId, jitterMs: window.__app.video.jitterMs };
   (await pc.getStats()).forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') Object.assign(r, { frames: s.framesDecoded ?? 0, w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond });
     if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') r.rttMs = (s.currentRoundTripTime ?? 0) * 1000;
@@ -93,13 +96,16 @@ const fail = [];
 const result = { at: new Date().toISOString(), measureMs: MEASURE_MS, limits: LIMITS };
 try {
   await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
-  const pres = native(['--name', 'Transmissor', '--synth', '--audio', 'tone', '--upload', '10'], 'pai');
+  const pres = native(['--name', 'Transmissor', '--synth', '--audio', 'tone', '--upload', '20'], 'pai');
   procs.push(pres);
   await until(() => pres.code(), 15_000, 'convite');
   const code = pres.code();
   const relay = native(['--watch', code, '--name', 'Relay'], 'relay');
   procs.push(relay);
   await until(async () => (await relay.stats()).fps >= 50, 30_000, 'relay a 60 fps');
+  const direct = native(['--watch', code, '--name', 'Direto'], 'direto');
+  procs.push(direct);
+  await until(async () => (await direct.stats()).fps >= 50, 30_000, 'espectador direto a 60 fps');
   await sleep(3000);
   const ramBefore = memMB(relay.p.pid);
 
@@ -114,7 +120,7 @@ try {
   await until(async () => (await webStats(page))?.frames > 0, 30_000, 'primeiro quadro no Chrome');
   await until(async () => (await kid.stats()).fps >= 50, 30_000, 'filho nativo a 60 fps');
   await sleep(3000);
-  await relay.stats(); // reset the window
+  await Promise.all([relay.stats(), direct.stats()]); // reset the window
   const w0 = await webStats(page);
   const lat = [];
   const end = Date.now() + MEASURE_MS;
@@ -124,13 +130,19 @@ try {
     await sleep(100);
   }
   const w1 = await webStats(page);
-  const [rs, ks] = [await relay.stats(), await kid.stats()];
+  const [rs, ks, ds] = [await relay.stats(), await kid.stats(), await direct.stats()];
   const ramAfter = memMB(relay.p.pid);
   lat.sort((a, b) => a - b);
   const chrome = { parentIsRelay: w1.parent !== null, fps: +((w1.frames - w0.frames) / (MEASURE_MS / 1000)).toFixed(1), res: `${w1.w}x${w1.h}`, rttMs: w1.rttMs, clockMs: lat.length ? { p50: lat[lat.length >> 1], p95: lat[Math.floor(lat.length * 0.95)] } : null };
-  const rtts = rs.relay.childRttMs ?? [];
-  const hopMs = +(rs.relay.fwdMsP95 + Math.max(0, ...rtts) / 2).toFixed(2);
-  result.steady = { relay: { fps: rs.fps, latencyMs: rs.latencyMs, ...rs.relay }, nativeChild: { fps: ks.fps, res: `${ks.w}x${ks.h}`, latencyMs: ks.latencyMs, freezes: ks.freezes }, chrome, hopMs, ram: { before: ramBefore, after: ramAfter, extra: +(ramAfter - ramBefore).toFixed(1) } };
+  // Path without the buffers; the relay's child also waited in the relay's buffer.
+  const path = (lat, buf) => lat - buf;
+  const directPath = path(ds.latencyMs.median, ds.jitterMs);
+  const hop = { nativeMs: +(path(ks.latencyMs.median, ks.jitterMs) - rs.jitterMs - directPath).toFixed(1),
+    chromeMs: chrome.clockMs ? +(path(chrome.clockMs.p50, w1.jitterMs) - rs.jitterMs - directPath).toFixed(1) : null };
+  const hopMs = Math.max(hop.nativeMs, hop.chromeMs ?? 0);
+  result.steady = { relay: { fps: rs.fps, latencyMs: rs.latencyMs, jitterMs: rs.jitterMs, ...rs.relay }, direct: { fps: ds.fps, latencyMs: ds.latencyMs, jitterMs: ds.jitterMs },
+    nativeChild: { fps: ks.fps, res: `${ks.w}x${ks.h}`, latencyMs: ks.latencyMs, jitterMs: ks.jitterMs, freezes: ks.freezes }, chrome: { ...chrome, jitterMs: w1.jitterMs }, hop, hopMs, ram: { before: ramBefore, after: ramAfter, extra: +(ramAfter - ramBefore).toFixed(1) } };
+  if (!(ds.fps >= 50)) fail.push(`espectador direto ${ds.fps} fps`);
   if (rs.relay.connected !== 2) fail.push(`relay com ${rs.relay.connected} filhos conectados`);
   if (!(chrome.fps >= 50)) fail.push(`Chrome ${chrome.fps} fps`);
   if (!(ks.fps >= 50)) fail.push(`filho nativo ${ks.fps} fps`);
@@ -158,7 +170,7 @@ try {
     back(async () => (await kid.stats()).fps >= 30, 'filho nativo de volta sem o relay'),
   ]);
   const logs = procs.flatMap((p) => p.log);
-  const conflicts = logs.filter((l) => /409/.test(l));
+  const conflicts = logs.filter((l) => /\b409\b/.test(l));
   if (conflicts.length) fail.push(`409: ${conflicts[0]}`);
   result.reconnect = { nativeChildRestartS: kidBackS, chromeAfterRelayDiesS: chromeBackS, nativeChildAfterRelayDiesS: kidBack2S, conflicts };
   result.log = logs.filter((l) => /repasse|assistindo|conex|erro|espectador|teste/.test(l)).slice(-40);
@@ -169,7 +181,8 @@ try {
   mkdirSync(path.join(ROOT, 'e2e/bench/results'), { recursive: true });
   writeFileSync(path.join(ROOT, 'e2e/bench/results/s3-1.json'), `${JSON.stringify(result, null, 2)}\n`);
   const s = result.steady;
-  console.log(s ? `salto ${s.hopMs} ms (repasse p50 ${s.relay.fwdMsP50} p95 ${s.relay.fwdMsP95} ms, RTT filhos ${s.relay.childRttMs}), RAM ${s.ram.before} → ${s.ram.after} MB (+${s.ram.extra}), ` +
+  console.log(s ? `salto filho nativo ${s.hop.nativeMs} ms, Chrome ${s.hop.chromeMs} ms (buffer relay ${s.relay.jitterMs}, direto ${s.direct.jitterMs}, filho ${s.nativeChild.jitterMs}, Chrome ${s.chrome.jitterMs} ms; lat direto ${s.direct.latencyMs.median} ms; ` +
+    `atraso do relay p50 ${s.relay.fwdMsP50} p95 ${s.relay.fwdMsP95} ms, RTT filhos ${s.relay.childRttMs}), RAM ${s.ram.before} → ${s.ram.after} MB (+${s.ram.extra}), ` +
     `relay ${s.relay.fps} fps, filho nativo ${s.nativeChild.fps} fps lat ${s.nativeChild.latencyMs?.median} ms, Chrome ${s.chrome.fps} fps lat ${s.chrome.clockMs?.p50} ms, PLI de filhos ${s.relay.childPlis}` : 'sem medição');
   if (result.reconnect) console.log(`reconexão: filho nativo ${result.reconnect.nativeChildRestartS} s; sem relay: Chrome ${result.reconnect.chromeAfterRelayDiesS} s, nativo ${result.reconnect.nativeChildAfterRelayDiesS} s`);
   console.log(fail.length ? `FALHOU: ${fail.join('; ')}` : 'OK');
