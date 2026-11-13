@@ -218,12 +218,15 @@ async function round(n) {
       fallback.push({ codec: s.codec, software: s.software, warning: warnings.at(-1), viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
     }
     const after = await rtpStats(page);
+    // Frames presented since steady, from the <video> element: survives the new RTCPeerConnection of a
+    // renegotiation (framesDecoded restarts at 0 on it). ponytail: __frames keeps the last 10-20k only.
+    const framesSinceSteady = maxGap(await page.evaluate(() => window.__frames), tA + secs * 1000, Date.now()).frames;
     const ns = await natStats();
     const result = {
       label: `${opt.label}-${n}`, at: new Date().toISOString(), viewer: `${opt.viewer} ${browserVersion}`,
       source: opt.screen ? 'monitor (WGC)' : 'synth 1080p60 + relógio', offeredProfile: opt.profile, noHw: opt['no-hw'],
       measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, warnings,
-      afterFaults: { resolution: `${after.video.w}x${after.video.h}`, framesSinceSteady: after.video.frames - b.video.frames },
+      afterFaults: { resolution: `${after.video.w}x${after.video.h}`, framesSinceSteady, codec: after.video.codec },
       presenterStats: ns, presenterLog: log,
     };
     const fail = [];
@@ -238,8 +241,10 @@ async function round(n) {
     if (!(result.afterFaults.framesSinceSteady > 0)) fail.push('vídeo parou depois das falhas');
     if (opt.profile !== '42e01f' && opt.viewer === 'firefox' && !ns.live.some((e) => e.event === 'fallback')) fail.push('sem fallback para 42e01f');
     if (opt.codec) {
-      const want = ns.notice ? MIME.h264 : MIME[opt.codec];
-      if (!steady.codec?.startsWith(want)) fail.push(`codec ${steady.codec}, esperado ${want}`);
+      // After the faults: the codec the viewer decodes now must be the one the presenter switched to.
+      const want = MIME[ns.codec.toLowerCase().replace('.', '')];
+      if (!after.video.codec?.startsWith(want)) fail.push(`codec depois das falhas ${after.video.codec}, esperado ${want}`);
+      if (!opt.fallback && !steady.codec?.startsWith(ns.notice ? MIME.h264 : MIME[opt.codec])) fail.push(`codec ${steady.codec}`);
       if (steady.freezes > 0) fail.push(`${steady.freezes} congelamentos`);
       if (steady.maxFrameGap.maxGapMs > 500) fail.push(`maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
     }
