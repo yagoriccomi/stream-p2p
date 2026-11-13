@@ -4,7 +4,9 @@
 // a live bitrate change and an encoder failure (recreate), each as the viewer's longest frame gap.
 //
 //   node e2e/native-1a.js [--rounds N] [--label s1a] [--viewer edge|firefox] [--profile 4d001f]
-//                         [--no-hw] [--screen] [--measure-ms 10000]
+//                         [--no-hw] [--screen] [--measure-ms 10000] [--codec h264|h265|av1|vp9|vp8]
+// --codec (slice 7): the presenter encodes that format (or falls back to H.264 with a notice);
+// measures 60 s by default and checks 0 freezes, longest gap <= 500 ms and the codec received.
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
@@ -20,13 +22,14 @@ const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
-  'measure-ms': { type: 'string', default: '10000' },
+  'measure-ms': { type: 'string' }, codec: { type: 'string' },
 } });
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
 const PORT = 3990 + Math.floor(Math.random() * 9);
 const BASE = `http://localhost:${PORT}`;
-const MEASURE_MS = Number(opt['measure-ms']);
+const MEASURE_MS = Number(opt['measure-ms'] ?? (opt.codec ? 60_000 : 10_000));
+const MIME = { h264: 'video/H264', h265: 'video/H265', av1: 'video/AV1', vp9: 'video/VP9', vp8: 'video/VP8' };
 const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100 };
 const BROWSER = opt.viewer === 'firefox' ? process.env.FIREFOX_PATH : process.env.CHROME_PATH ?? [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -104,7 +107,7 @@ const maxGap = (frames, from, to) => {
 async function round(n) {
   const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT }, stdio: ['ignore', 'pipe', 'pipe'] });
   await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
-  const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth'])];
+  const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
   const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
@@ -208,12 +211,18 @@ async function round(n) {
     if (!(ns.recreates >= 1)) fail.push('falha repetida não recriou o encoder');
     if (!(result.afterFaults.framesSinceSteady > 0)) fail.push('vídeo parou depois das falhas');
     if (opt.profile !== '42e01f' && opt.viewer === 'firefox' && !ns.live.some((e) => e.event === 'fallback')) fail.push('sem fallback para 42e01f');
+    if (opt.codec) {
+      const want = ns.notice ? MIME.h264 : MIME[opt.codec];
+      if (!steady.codec?.startsWith(want)) fail.push(`codec ${steady.codec}, esperado ${want}`);
+      if (steady.freezes > 0) fail.push(`${steady.freezes} congelamentos`);
+      if (steady.maxFrameGap.maxGapMs > 500) fail.push(`maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
+    }
     if (opt['no-hw'] && !ns.software) fail.push('sem GPU não caiu para o MFT de software');
     result.failures = fail;
     mkdirSync(path.join(ROOT, 'e2e/bench/results'), { recursive: true });
     const file = path.join(ROOT, `e2e/bench/results/${opt.label}-${n}.json`);
     writeFileSync(file, `${JSON.stringify(result, null, 2)}\n`);
-    console.log(`[${result.label}] ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
+    console.log(`[${result.label}] ${steady.codec}${ns.notice ? ` (aviso: ${ns.notice})` : ''} ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, congelamentos ${steady.freezes}, maior intervalo ${steady.maxFrameGap.maxGapMs} ms, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
     return fail.length === 0;
   } finally {
     await browser?.close().catch(() => {});
