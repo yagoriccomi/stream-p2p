@@ -5,6 +5,8 @@
 //!            [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps N] [--upload MBPS]
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
+//!   | {"cmd":"source","monitor":I} | {"cmd":"source","window":HWND} | {"cmd":"source","synth":true}
+//!     (the live source switch: same peers, new capture; the encoder reopens only on a new size)
 //! stderr: the log (catalog §2.9 plan-B messages included).
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
 //! headless as a child process, so the 1a path is what streams.
@@ -189,6 +191,24 @@ enum Source {
     Synth(Synth, Instant),
 }
 
+impl Source {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Source::Screen(s) => (s.w, s.h),
+            Source::Synth(s, _) => (s.w, s.h),
+        }
+    }
+}
+
+/// The `source` command's target: `synth`, a `window` (HWND) or a `monitor` index.
+fn open_source(v: &Value, device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> windows::core::Result<Source> {
+    if v["synth"].as_bool() == Some(true) {
+        return Ok(Source::Synth(Synth::new(MAX_W, MAX_H), Instant::now()));
+    }
+    let item = capture::item(v["monitor"].as_u64().map(|m| m as usize), v["window"].as_i64().map(|h| h as isize))?;
+    Screen::new(device, ctx, &item).map(Source::Screen)
+}
+
 #[derive(Default)]
 struct Counters {
     captured: u64,
@@ -230,10 +250,8 @@ fn main() {
             }
         }
     };
-    let (w, h) = match &source {
-        Source::Screen(s) => (s.w, s.h),
-        Source::Synth(s, _) => (s.w, s.h),
-    };
+    let (mut w, mut h) = source.size();
+    let mut src_kind = if args.window.is_some() { "window" } else { "monitor" }; // web's st.src
     let mut profile = args.profile;
     let probed = encode::probe();
     eprintln!("formatos deste PC: {}", probed.iter().map(|(c, n)| format!("{} ({n})", c.label())).collect::<Vec<_>>().join(", "));
@@ -351,7 +369,7 @@ fn main() {
                     }
                     if !start_sent && s["presenterId"].as_str() != Some(me.as_str()) {
                         start_sent = true;
-                        signaling.send(json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": "monitor", "latency": "auto"}));
+                        signaling.send(json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": src_kind, "latency": "auto"}));
                         eprintln!("transmissão: iniciada ({MODE})");
                     }
                 }
@@ -448,6 +466,31 @@ fn main() {
                     live.push(json!({"cmd": "bitrate", "kbps": kbps, "ok": r.is_ok(), "error": r.err(), "applyMs": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
                 }
                 "fault" => inject += v["n"].as_u64().unwrap_or(1) as u32,
+                "source" => {
+                    let t0 = Instant::now();
+                    let r = open_source(&v, &device, &ctx).map(|next| {
+                        source = next;
+                        if source.size() != (w, h) {
+                            (w, h) = source.size();
+                            match make_encoder(&device, &ctx, w, h, enc.codec, enc.software, profile, enc.bitrate) {
+                                Ok(e) => drop(std::mem::replace(&mut enc, e)),
+                                Err(e) => retry = Some(reopen_failed(&e, enc.codec, enc.software, Duration::ZERO)),
+                            }
+                            need_input = 0;
+                            fed_at.clear();
+                        }
+                        want_key = true;
+                        src_kind = if v["window"].is_i64() { "window" } else { "monitor" };
+                        if start_sent {
+                            signaling.send(json!({"type": "streamState", "source": src_kind}));
+                        }
+                    });
+                    if let Err(e) = &r {
+                        eprintln!("captura: troca de fonte falhou ({e}); segue a anterior");
+                        println!("Aviso: Não deu para trocar a fonte. A transmissão segue com a anterior.");
+                    }
+                    live.push(json!({"cmd": "source", "ok": r.is_ok(), "error": r.err().map(|e| e.to_string()), "w": w, "h": h, "ms": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                }
                 _ => {}
             }
         }

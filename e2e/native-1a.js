@@ -16,6 +16,8 @@
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
+// --switch (slice 15a): live source switch synth → monitor → synth through stdin; each must
+// succeed with the same viewer connected and the video back in <= 2 s.
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -28,7 +30,7 @@ import puppeteer from 'puppeteer-core';
 const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
-  'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
+  switch: { type: 'boolean', default: false }, 'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
   'measure-ms': { type: 'string' }, codec: { type: 'string' }, fallback: { type: 'boolean', default: false },
   refuse: { type: 'boolean', default: false },
 } });
@@ -235,6 +237,15 @@ async function round(n) {
       const s = await natStats();
       fallback.push({ codec: s.codec, software: s.software, warning: warnings.at(-1), viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
     }
+    // ── live source switch: synth → monitor 0 → synth, same viewer ──
+    const switches = [];
+    for (const cmd of opt.switch ? [{ cmd: 'source', monitor: 0 }, { cmd: 'source', synth: true }] : []) {
+      const at = Date.now();
+      nat.stdin.write(`${JSON.stringify(cmd)}\n`);
+      await sleep(3000);
+      const ev = (await natStats()).live.filter((e) => e.cmd === 'source').at(-1);
+      switches.push({ to: cmd.monitor ?? 'synth', ev, viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
+    }
     const after = await rtpStats(page);
     // Frames presented since steady, from the <video> element: survives the new RTCPeerConnection of a
     // renegotiation (framesDecoded restarts at 0 on it). ponytail: __frames keeps the last 10-20k only.
@@ -243,7 +254,7 @@ async function round(n) {
     const result = {
       label: `${opt.label}-${n}`, at: new Date().toISOString(), viewer: `${opt.viewer} ${browserVersion}`,
       source: opt.screen ? 'monitor (WGC)' : 'synth 1080p60 + relógio', offeredProfile: opt.profile, noHw: opt['no-hw'],
-      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, warnings,
+      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, switches, warnings,
       afterFaults: { resolution: `${after.video.w}x${after.video.h}`, framesSinceSteady, codec: after.video.codec },
       presenterStats: ns, presenterLog: log,
     };
@@ -265,6 +276,10 @@ async function round(n) {
       if (!opt.fallback && !steady.codec?.startsWith(ns.notice ? MIME.h264 : MIME[opt.codec])) fail.push(`codec ${steady.codec}`);
       if (steady.freezes > 0) fail.push(`${steady.freezes} congelamentos`);
       if (steady.maxFrameGap.maxGapMs > 500) fail.push(`maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
+    }
+    for (const s of switches) {
+      if (!s.ev?.ok) fail.push(`troca para ${s.to}: ${s.ev?.error ?? 'sem evento'}`);
+      if (s.viewer.maxGapMs > 2000) fail.push(`troca para ${s.to}: vídeo parado ${s.viewer.maxGapMs} ms`);
     }
     for (const f of fallback) if (f.viewer.maxGapMs > 2000) fail.push(`recriação (${f.codec}${f.software ? ' software' : ''}): vídeo parado ${f.viewer.maxGapMs} ms`);
     if (opt.fallback && !(ns.software && ns.codec === 'H.264')) fail.push(`falhas repetidas sem plano B (${ns.codec}${ns.software ? ' software' : ''})`);

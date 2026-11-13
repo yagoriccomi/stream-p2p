@@ -8,7 +8,7 @@
 //!   swapchain      : own DXGI flip swap chain on a child HWND over the preview area; Slint only
 //!                    redraws when the UI itself changes.
 //! `--bench <s>`: after 3 s of warm-up, prints {"cpuCorePct", "workingSetMB", ...} and quits.
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -141,8 +141,8 @@ slint::slint! {
                     width: 810px;
                     model: root.sources;
                     current-index <=> root.source-index;
-                    enabled: !root.live && !root.starting;
-                    accessible-label: "O que compartilhar";
+                    enabled: !root.starting;
+                    accessible-label: root.live ? "Trocar fonte" : "O que compartilhar";
                     selected => { root.source-changed(self.current-index); }
                 }
             }
@@ -197,6 +197,14 @@ impl Src {
         match self {
             Src::Monitor(i) => vec!["--monitor".into(), i.to_string()],
             Src::Window(h) => vec!["--window".into(), h.to_string()],
+        }
+    }
+
+    /// Live switch for the running child (main.rs `source` command).
+    fn cmd(self) -> serde_json::Value {
+        match self {
+            Src::Monitor(i) => json!({"cmd": "source", "monitor": i}),
+            Src::Window(h) => json!({"cmd": "source", "window": h}),
         }
     }
 }
@@ -726,16 +734,22 @@ pub fn run(args: &Args) {
     if let Some(s) = src_of(first as i32) {
         let _ = tx.send(Msg::Source(s));
     }
+    let child: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
     {
-        let (tx, src_of) = (tx.clone(), src_of.clone());
+        let (tx, src_of, child, weak) = (tx.clone(), src_of.clone(), child.clone(), app.as_weak());
         app.on_source_changed(move |i| {
-            if let Some(s) = src_of(i) {
-                let _ = tx.send(Msg::Source(s));
+            let Some(s) = src_of(i) else { return };
+            let _ = tx.send(Msg::Source(s));
+            // Live: the child swaps its capture, same session and viewers (web's "Trocar fonte").
+            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+                if writeln!(stdin, "{}", s.cmd()).is_ok() {
+                    if let Some(a) = weak.upgrade() {
+                        a.set_status("Fonte trocada. A transmissão continua.".into());
+                    }
+                }
             }
         });
     }
-
-    let child: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
     {
         let (child, weak, server, audio) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone());
         app.on_toggle(move || {
@@ -833,6 +847,12 @@ pub fn run(args: &Args) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_source_command() {
+        assert_eq!(Src::Monitor(1).cmd().to_string(), r#"{"cmd":"source","monitor":1}"#);
+        assert_eq!(Src::Window(42).cmd().to_string(), r#"{"cmd":"source","window":42}"#);
+    }
 
     #[test]
     fn letterbox_centers_and_fits() {
