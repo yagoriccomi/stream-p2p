@@ -26,25 +26,14 @@ pub struct Audio {
 }
 
 impl Audio {
-    /// `kind`: "system" | "tone" | "off". System audio failing is not fatal (catalog §2.9):
-    /// the stream goes on with video and silence, and the log says why.
-    pub fn new(kind: &str) -> Audio {
+    /// `kind`: "system" | "tone" | "off"; `window`: the shared window's HWND, whose program alone
+    /// is heard. System audio failing is not fatal (catalog §2.9): the stream goes on with video
+    /// and silence, and the log says why.
+    pub fn new(kind: &str, window: Option<isize>) -> Audio {
         let src = match kind {
             "tone" => Source::Tone(0),
             "off" => Source::Off,
-            _ => {
-                let (tx, rx) = mpsc::channel();
-                match crate::sysaudio::start(tx, None, None, None) {
-                    Ok(()) => {
-                        eprintln!("áudio: som do sistema (loopback, sem o próprio app)");
-                        Source::System(rx)
-                    }
-                    Err(e) => {
-                        eprintln!("áudio: não conseguimos acessar o áudio ({e}); transmitindo só vídeo");
-                        Source::Off
-                    }
-                }
-            }
+            _ => system(window),
         };
         let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio).expect("opus");
         enc.set_bitrate(Bitrate::BitsPerSecond(std::num::NonZeroU32::new(KBPS * 1000).unwrap()));
@@ -80,6 +69,37 @@ impl Audio {
     }
 }
 
+/// Same program as the web after a source switch: a window narrows the sound to its program,
+/// the screen goes back to everything but this app. Tone and off stay as they are.
+impl Audio {
+    pub fn retarget(&mut self, window: Option<isize>) {
+        if matches!(self.src, Source::System(_)) {
+            self.src = system(window);
+        }
+    }
+}
+
+fn system(window: Option<isize>) -> Source {
+    let (tx, rx) = mpsc::channel();
+    let r = match window {
+        Some(h) => crate::sysaudio::start(tx.clone(), Some(h as u64), None, None).map(|_| "da janela compartilhada").or_else(|e| {
+            eprintln!("áudio: som da janela falhou ({e}); usando o som do sistema");
+            crate::sysaudio::start(tx, None, None, None).map(|_| "do sistema (loopback, sem o próprio app)")
+        }),
+        None => crate::sysaudio::start(tx, None, None, None).map(|_| "do sistema (loopback, sem o próprio app)"),
+    };
+    match r {
+        Ok(what) => {
+            eprintln!("áudio: som {what}");
+            Source::System(rx)
+        }
+        Err(e) => {
+            eprintln!("áudio: não conseguimos acessar o áudio ({e}); transmitindo só vídeo");
+            Source::Off
+        }
+    }
+}
+
 impl Drop for Audio {
     fn drop(&mut self) {
         if matches!(self.src, Source::System(_)) {
@@ -92,9 +112,16 @@ impl Drop for Audio {
 mod tests {
     #[test]
     fn tone_encodes_20ms_packets() {
-        let mut a = super::Audio::new("tone");
+        let mut a = super::Audio::new("tone", None);
         let p = a.next();
         assert!(p.len() > 10, "opus packet: {} bytes", p.len());
         assert_eq!(a.samples, 960);
+    }
+
+    #[test]
+    fn window_audio_needs_a_live_window() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        // An HWND that names no window: the window path is taken and refused before any WASAPI call.
+        assert_eq!(crate::sysaudio::start(tx, Some(0x7fff_fff0), None, None), Err("a janela escolhida não existe mais".into()));
     }
 }

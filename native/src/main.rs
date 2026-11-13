@@ -272,7 +272,7 @@ fn main() {
     // Plan B by necessity (not --encoder software): the window warns after the invite [ADR §2.9].
     let no_gpu = enc.software && !args.software;
     eprintln!("codificador: {} {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.codec.label(), enc.name, args.kbps, profile.level_id());
-    let mut audio = audio::Audio::new(&args.audio);
+    let mut audio = audio::Audio::new(&args.audio, args.window);
 
     let sock = net::bind().unwrap_or_else(|e| {
         eprintln!("erro: UDP: {e}");
@@ -481,6 +481,7 @@ fn main() {
                         }
                         want_key = true;
                         src_kind = if v["window"].is_i64() { "window" } else { "monitor" };
+                        audio.retarget(v["window"].as_i64().map(|h| h as isize));
                         if start_sent {
                             signaling.send(json!({"type": "streamState", "source": src_kind}));
                         }

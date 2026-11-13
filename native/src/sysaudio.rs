@@ -32,7 +32,6 @@ static GENERATION: AtomicU32 = AtomicU32::new(0);
 static EXCLUDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static EXCLUDE_VER: AtomicU32 = AtomicU32::new(0);
 
-#[allow(dead_code)] // window source: used once the 1b picker shares a window
 #[link(name = "user32")]
 extern "system" {
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
