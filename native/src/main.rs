@@ -39,6 +39,8 @@ use net::{Answer, Peer, PT_OPUS};
 const MODE: &str = "1080p60";
 const DEFAULT_KBPS: u32 = 8000; // server/topology.js MODES['1080p60']
 const KEY_MIN_GAP: Duration = Duration::from_millis(500);
+/// Recreates of the same encoder before falling back: other format to H.264, then GPU to software [ADR §2.9].
+const FALLBACK_AFTER: u64 = 3;
 
 struct Args {
     server: String,
@@ -497,15 +499,40 @@ fn main() {
             c.faults += 1;
             c.dropped += 1;
             if faults.hit(Instant::now()) {
-                eprintln!("aviso: O codificador falhou, reiniciando ({e})");
-                let (sw, bps, codec) = (enc.software, enc.bitrate, enc.codec);
+                // ponytail: lifetime count, no decay; a rare fault days apart still adds up. Time window if it shows.
+                let (mut sw, bps, mut codec) = (enc.software, enc.bitrate, enc.codec);
+                let n = if c.recreates + 1 < FALLBACK_AFTER {
+                    "O codificador falhou, reiniciando."
+                } else if codec != Codec::H264 {
+                    codec = Codec::H264;
+                    "O codificador falhou de novo. Mudamos para H.264."
+                } else if !sw {
+                    sw = true;
+                    "O codificador da placa de vídeo falhou de novo. A transmissão vai usar mais processador."
+                } else {
+                    "O codificador falhou, reiniciando."
+                };
+                eprintln!("aviso: {n} ({e})");
+                println!("Aviso: {n}"); // the window shows it (ui.rs start)
+                if (codec, sw) != (enc.codec, enc.software) {
+                    notice = Some(n.into()); // stats: the format/encoder in use changed
+                }
                 let t = Instant::now();
                 drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, codec, sw, profile, bps)));
                 need_input = 0;
                 fed_at.clear();
                 c.recreates += 1;
                 last_key = Instant::now();
-                live.push(json!({"event": "recreate", "error": format!("{:#010x}", e.code().0), "ms": t.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                live.push(json!({"event": "recreate", "error": format!("{:#010x}", e.code().0), "codec": enc.codec.label(), "software": enc.software, "ms": t.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                if peers.values().any(|p| p.codec != enc.codec) {
+                    offered.retain(|&c| c == enc.codec);
+                    let ids: Vec<String> = peers.keys().cloned().collect();
+                    for id in ids {
+                        let (np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
+                        signaling.send(json!({"type": "signal", "to": id, "data": data}));
+                        peers.insert(id, np);
+                    }
+                }
             } else {
                 eprintln!("codificador: erro {:#010x}, quadro descartado", e.code().0);
             }

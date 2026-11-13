@@ -7,6 +7,8 @@
 //                         [--no-hw] [--screen] [--measure-ms 10000] [--codec h264|h265|av1|vp9|vp8]
 // --codec (slice 7): the presenter encodes that format (or falls back to H.264 with a notice);
 // measures 60 s by default and checks 0 freezes, longest gap <= 500 ms and the codec received.
+// --fallback (slice 8): keeps failing the encoder until it falls back (H.265/AV1 to H.264, then GPU
+// to software MFT); each time the video must resume in <= 2 s and the window gets the warning line.
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
@@ -23,7 +25,7 @@ const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
-  'measure-ms': { type: 'string' }, codec: { type: 'string' },
+  'measure-ms': { type: 'string' }, codec: { type: 'string' }, fallback: { type: 'boolean', default: false },
 } });
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
@@ -123,6 +125,7 @@ async function round(n) {
   const log = [];
   nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
   let invite = null;
+  const warnings = [];
   const waiting = [];
   let partial = ''; // a long stats line arrives in several chunks
   nat.stdout.on('data', (d) => {
@@ -131,6 +134,7 @@ async function round(n) {
     for (const line of lines.filter(Boolean)) {
       const m = line.match(/^Convite: (\S+)/);
       if (m) invite = m[1];
+      else if (line.startsWith('Aviso: ')) warnings.push(line.slice(7));
       else if (line.startsWith('{')) waiting.shift()?.(JSON.parse(line).stats);
     }
   });
@@ -204,12 +208,21 @@ async function round(n) {
       await sleep(3000);
       faults.push({ injected: nFaults, viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
     }
+    // ── repeated failures: recreate until the fallback (main.rs FALLBACK_AFTER) ──
+    const fallback = [];
+    for (let i = 0; opt.fallback && i < 3; i++) {
+      const at = Date.now();
+      nat.stdin.write(`${JSON.stringify({ cmd: 'fault', n: 2 })}\n`);
+      await sleep(3000);
+      const s = await natStats();
+      fallback.push({ codec: s.codec, software: s.software, warning: warnings.at(-1), viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
+    }
     const after = await rtpStats(page);
     const ns = await natStats();
     const result = {
       label: `${opt.label}-${n}`, at: new Date().toISOString(), viewer: `${opt.viewer} ${browserVersion}`,
       source: opt.screen ? 'monitor (WGC)' : 'synth 1080p60 + relógio', offeredProfile: opt.profile, noHw: opt['no-hw'],
-      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults,
+      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, warnings,
       afterFaults: { resolution: `${after.video.w}x${after.video.h}`, framesSinceSteady: after.video.frames - b.video.frames },
       presenterStats: ns, presenterLog: log,
     };
@@ -230,12 +243,15 @@ async function round(n) {
       if (steady.freezes > 0) fail.push(`${steady.freezes} congelamentos`);
       if (steady.maxFrameGap.maxGapMs > 500) fail.push(`maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
     }
+    for (const f of fallback) if (f.viewer.maxGapMs > 2000) fail.push(`recriação (${f.codec}${f.software ? ' software' : ''}): vídeo parado ${f.viewer.maxGapMs} ms`);
+    if (opt.fallback && !(ns.software && ns.codec === 'H.264')) fail.push(`falhas repetidas sem plano B (${ns.codec}${ns.software ? ' software' : ''})`);
+    if (opt.fallback && !warnings.some((w) => /falhou de novo/.test(w))) fail.push(`sem aviso de plano B (${warnings.join(' | ')})`);
     if (opt['no-hw'] && !ns.software) fail.push('sem GPU não caiu para o MFT de software');
     result.failures = fail;
     mkdirSync(path.join(ROOT, 'e2e/bench/results'), { recursive: true });
     const file = path.join(ROOT, `e2e/bench/results/${opt.label}-${n}.json`);
     writeFileSync(file, `${JSON.stringify(result, null, 2)}\n`);
-    console.log(`[${result.label}] ${steady.codec}${ns.notice ? ` (aviso: ${ns.notice})` : ''} ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, congelamentos ${steady.freezes}, maior intervalo ${steady.maxFrameGap.maxGapMs} ms, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
+    console.log(`[${result.label}] ${steady.codec}${ns.notice ? ` (aviso: ${ns.notice})` : ''} ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, congelamentos ${steady.freezes}, maior intervalo ${steady.maxFrameGap.maxGapMs} ms, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}${fallback.length ? `; plano B ${fallback.map((f) => `${f.codec}${f.software ? '/sw' : ''} ${f.viewer.maxGapMs} ms`).join(', ')}; aviso "${warnings.at(-1)}"` : ''}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
     return fail.length === 0;
   } catch (e) {
     // A timeout throws before the result file: keep the presenter log, or the failing step is blind.

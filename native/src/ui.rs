@@ -641,6 +641,9 @@ fn start(server: &str, audio: &str, name: &str, src: Src, app: slint::Weak<App>)
                     a.set_live(true);
                     a.set_status("Ao vivo. Mande o convite para quem vai assistir.".into());
                 });
+            } else if let Some(n) = line.strip_prefix("Aviso: ") {
+                let n = n.to_string();
+                let _ = app.upgrade_in_event_loop(move |a| a.set_status(n.into()));
             }
         }
         let _ = app.upgrade_in_event_loop(|a| {

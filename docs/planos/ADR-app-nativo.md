@@ -106,7 +106,7 @@ Regra geral [a005#2]: cada problema tem aviso em linguagem simples, atalho quand
 | Extensão HEVC ausente (assistir H.265) [20] | "Para ver H.265 falta uma extensão gratuita do Windows." | Abrir a extensão HEVC na Microsoft Store | Pede ao pai o vídeo em H.264 (relay recodifica) |
 | Sem GPU ou GPU sem encoder [03], [13] | "Sua placa de vídeo não codifica vídeo. A transmissão vai usar mais processador." | Dica de baixar resolução ou fps | MS H.264 software MFT: 1080p60 a ~1,5 núcleo e 91 MB neste PC [13] |
 | Espectador rejeita o formato (hoje o presenter entra em pânico com `RemoteSdp missing a=ice-ufrag/pwd`) [19] | Nenhum para o espectador; no log: "formato recusado, usando H.264" | — | Trata a recusa sem pânico e renegocia em 42e01f |
-| Erro `ProcessOutput 0x8000FFFF` do MFT após trocar o bitrate [13] | Só aparece se repetir: "O codificador falhou, reiniciando." | — | Descarta o quadro; se repetir, reinicia o stream do MFT com keyframe. Causa não investigada |
+| Erro `ProcessOutput 0x8000FFFF` do MFT (visto após trocar o bitrate [13]) | Só aparece se repetir: "O codificador falhou, reiniciando."; na 3ª recriação: "O codificador falhou de novo. Mudamos para H.264." ou "O codificador da placa de vídeo falhou de novo. A transmissão vai usar mais processador." | — | Descarta o quadro; se repetir, recria o encoder com keyframe; na 3ª recriação, cai para H.264 e depois para o MFT de software. Causa (fatia 8a): `ProcessOutput` no MFT assíncrono sem `METransformHaveOutput` pendente, como depois do `FLUSH` do redimensionamento do bench 13; trocar o bitrate sozinho não provoca (teste `take_without_pending_output_is_e_unexpected`) |
 | Rede ruim de um espectador [09], [18] | Para o espectador: "Sua conexão está fraca, a qualidade foi reduzida." | Teste de velocidade | Recodifica um degrau menor só para ele; com a GPU ocupada, move para outro relay ou repassa intacto |
 | GPU ocupada no relay (jogo) [18] | Para quem repassa: nenhum; no log | — | Move o filho para outro relay com folga; sem outro, repassa intacto |
 | TURN fora do ar ou bloqueado [15] | "Não foi possível conectar pelo servidor de apoio. Pode ser firewall ou rede da empresa." | Tentar de novo / copiar diagnóstico | Tenta UDP, TCP e TLS 443, nessa ordem; renova a credencial de `/ice.json` antes de expirar |
@@ -153,6 +153,6 @@ A lista cresce a cada fatia do plano. Toda fatia acrescenta os problemas que des
 | Recodificação com a GPU disputada (p95 25–31 ms) | [18] | Realocação ou repasse intacto [a008#4] |
 | TURN não testado contra coturn ou Cloudflare TLS 443 | [15] | Fatia de TURN |
 | Extensões da Store ausentes, build C de libvpx/dav1d, VP9 perfil 2 (P010) | [20] | Fatia de formatos |
-| Erro `0x8000FFFF` do MFT | [13] | Recuperação no catálogo; causa a investigar |
+| Erro `0x8000FFFF` do MFT | [13], fatia 8a | `ProcessOutput` sem `HaveOutput` pendente; recuperação e plano B no catálogo |
 | Rede ruim não comparada com a web (proxy TURN local satura com 3 × 8 Mbps) | [05] | Fatia de segundo PC |
 | Migração automática atinge todos de uma vez | [a008#3] | Fatia de migração com rollback |
