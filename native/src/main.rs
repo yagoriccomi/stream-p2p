@@ -8,13 +8,18 @@
 //! stderr: the log (catalog §2.9 plan-B messages included).
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
 //! headless as a child process, so the 1a path is what streams.
+//! No presenter flags (the user CLI of cli.rs, or a streamp2p:// link): the slice 9 app (shell.rs).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
 mod capture;
+mod cli;
 mod encode;
 mod msvc_shim;
 mod net;
+mod shell;
 mod sysaudio;
 mod ui;
+mod update;
 mod ws;
 
 use std::collections::HashMap;
@@ -40,7 +45,7 @@ const MODE: &str = "1080p60";
 const DEFAULT_KBPS: u32 = 8000; // server/topology.js MODES['1080p60']
 const KEY_MIN_GAP: Duration = Duration::from_millis(500);
 
-struct Args {
+pub struct Args {
     server: String,
     name: String,
     monitor: Option<usize>,
@@ -58,9 +63,9 @@ struct Args {
     exit_on_eof: bool,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
+pub const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
 
-fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{k} precisa de um valor\n{USAGE}"));
@@ -176,6 +181,14 @@ struct Counters {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = shell::main(&argv) {
+        std::process::exit(code); // slice 9: the app (CLI, deep link, tray), not the presenter
+    }
+    // A presenter run of the GUI-subsystem exe from a terminal borrows it for the log; pipes stay.
+    if unsafe { windows::Win32::System::Console::GetStdHandle(windows::Win32::System::Console::STD_ERROR_HANDLE) }.map_or(true, |h| h.is_invalid() || h.0.is_null()) {
+        let _ = unsafe { windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS) };
+    }
     let args = parse_args(std::env::args().skip(1)).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);

@@ -819,7 +819,9 @@ pub fn run(args: &Args) {
         timers.push(t);
     }
 
+    let _shell = crate::shell::attach(&app);
     app.run().unwrap();
+    crate::shell::detach();
     if let Some(mut c) = child.borrow_mut().take() {
         let _ = c.kill();
         let _ = c.wait();
