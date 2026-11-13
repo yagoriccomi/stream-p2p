@@ -1,0 +1,58 @@
+{
+  "scenario": "web",
+  "round": 3,
+  "measureMs": 10000,
+  "at": "2026-11-13T21:54:36.003Z",
+  "viewer": {
+    "audio": {
+      "adjMs": 0,
+      "avSkewMs": -58,
+      "deviceMs": 52,
+      "packets": 501,
+      "rmsDb": -3
+    },
+    "decodeErrors": 0,
+    "dropped": 0,
+    "fps": 55.7,
+    "freezes": 0,
+    "h": 1080,
+    "jitterMs": 60,
+    "keyframes": 0,
+    "latencyMs": {
+      "median": 81,
+      "p95": 83,
+      "samples": 139,
+      "vsyncMiss": 0
+    },
+    "maxGapMs": 80,
+    "plis": 0,
+    "w": 1920,
+    "workingSetMB": 89.7
+  },
+  "memory": {
+    "workingSetMB": 89.8,
+    "peakWorkingSetMB": 95.4
+  },
+  "limits": {
+    "latencyMs": 100,
+    "workingSetMB": 200,
+    "fps": 55,
+    "freezes": 0
+  },
+  "checks": {
+    "res": true,
+    "fps": true,
+    "latency": true,
+    "workingSet": true,
+    "freezes": true,
+    "audio": true
+  },
+  "ok": true,
+  "log": [
+    "rede: 192.168.0.250:61011 (UDP)",
+    "servidor: conectado",
+    "assistindo: pai 5788cd, buffer 120 ms",
+    "vídeo: conectado",
+    "vídeo: 1920x1080"
+  ]
+}
