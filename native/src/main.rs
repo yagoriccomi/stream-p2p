@@ -10,11 +10,13 @@
 //! headless as a child process, so the 1a path is what streams.
 mod audio;
 mod capture;
+mod decode;
 mod encode;
 mod msvc_shim;
 mod net;
 mod sysaudio;
 mod ui;
+mod viewer;
 mod ws;
 
 use std::collections::HashMap;
@@ -54,12 +56,13 @@ struct Args {
     ui: bool,
     render: ui::Render,
     bench: Option<u64>,
+    watch: Option<String>,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
+const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, watch: None };
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{k} precisa de um valor\n{USAGE}"));
         match k.as_str() {
@@ -72,6 +75,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 let v = val()?;
                 a.render = ui::Render::parse(&v).ok_or_else(|| format!("--render inválido: {v}"))?
             }
+            "--watch" => a.watch = Some(val()?),
             "--bench" => a.bench = Some(val()?.parse().map_err(|_| "--bench: segundos")?),
             "--synth" => a.synth = true,
             "--audio" => a.audio = val()?.to_string(),
@@ -187,6 +191,10 @@ fn main() {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
     str0m::crypto::from_feature_flags().install_process_default();
+    if let Some(code) = &args.watch {
+        viewer::run(&args.server, code, if args.name == "Transmissor" { "Espectador" } else { &args.name });
+        return;
+    }
 
     let (device, ctx) = d3d();
     let mut source = if args.synth {
