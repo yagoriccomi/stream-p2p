@@ -58,7 +58,7 @@ fn var_u32(v: u32) -> VARIANT {
     }
     x
 }
-fn var_bool(v: bool) -> VARIANT {
+pub(crate) fn var_bool(v: bool) -> VARIANT {
     let mut x = VARIANT::default();
     unsafe {
         let inner = &mut *x.Anonymous.Anonymous;
