@@ -13,6 +13,7 @@
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -26,7 +27,9 @@ const { values: opt } = parseArgs({ options: {
 } });
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
-const PORT = 3990 + Math.floor(Math.random() * 9);
+// Free port from the OS: the old 3990-3998 range collided with the other worktrees' harnesses
+// (server died with EADDRINUSE, seen as "timeout: servidor"). ponytail: tiny close-to-listen race.
+const PORT = await new Promise((r) => { const s = net.createServer().listen(0, () => { const p = s.address().port; s.close(() => r(p)); }); });
 const BASE = `http://localhost:${PORT}`;
 const MEASURE_MS = Number(opt['measure-ms'] ?? (opt.codec ? 60_000 : 10_000));
 const MIME = { h264: 'video/H264', h265: 'video/H265', av1: 'video/AV1', vp9: 'video/VP9', vp8: 'video/VP8' };
@@ -106,7 +109,14 @@ const maxGap = (frames, from, to) => {
 
 async function round(n) {
   const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT }, stdio: ['ignore', 'pipe', 'pipe'] });
-  await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
+  let serverErr = '';
+  server.stderr.on('data', (d) => { serverErr += d; });
+  const serverT0 = Date.now();
+  await withTimeout(new Promise((r, j) => {
+    server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r());
+    server.on('exit', (c) => j(new Error(`servidor saiu (${c}) na porta ${PORT}: ${serverErr.split('\n').find((l) => /Error/.test(l)) ?? serverErr}`)));
+  }), 10_000, 'servidor');
+  console.error(`[${opt.label}-${n}] servidor na porta ${PORT} em ${Date.now() - serverT0} ms`);
   const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
   const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -224,6 +234,10 @@ async function round(n) {
     writeFileSync(file, `${JSON.stringify(result, null, 2)}\n`);
     console.log(`[${result.label}] ${steady.codec}${ns.notice ? ` (aviso: ${ns.notice})` : ''} ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, congelamentos ${steady.freezes}, maior intervalo ${steady.maxFrameGap.maxGapMs} ms, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
     return fail.length === 0;
+  } catch (e) {
+    // A timeout throws before the result file: keep the presenter log, or the failing step is blind.
+    console.error(`[${opt.label}-${n}] ${e.message}; log do nativo:\n  ${log.join('\n  ')}`);
+    throw e;
   } finally {
     await browser?.close().catch(() => {});
     nat.stdin.end();
