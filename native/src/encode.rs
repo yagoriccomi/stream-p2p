@@ -139,8 +139,10 @@ pub fn pick(chosen: Codec, available: &[Codec]) -> (Codec, Option<String>) {
     }
 }
 
-/// The MFT's 0x8000FFFF after a bitrate change [r13]; anything else unexpected from the MFT
-/// is handled the same way (drop the frame; if it repeats, recreate the encoder).
+/// The MFT's 0x8000FFFF [r13]: ProcessOutput on the async MFT with no METransformHaveOutput
+/// pending (e.g. a stale event after a FLUSH, as in bench 13's live resize; a bitrate change
+/// alone does not cause it). Anything else unexpected from the MFT is handled the same way
+/// (drop the frame; if it repeats, recreate the encoder) [ADR §2.9].
 pub const E_UNEXPECTED: HRESULT = HRESULT(0x8000FFFFu32 as i32);
 
 fn var_u32(v: u32) -> VARIANT {

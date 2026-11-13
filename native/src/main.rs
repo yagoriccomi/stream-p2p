@@ -649,4 +649,31 @@ mod tests {
         assert_eq!((u.ui, u.render, u.window), (true, ui::Render::Swapchain, Some(1234)));
         assert!(args(&["--server", "http://x", "--render", "gdi"]).is_err());
     }
+
+    /// Cause of the MFT's 0x8000FFFF [ADR §2.9]: ProcessOutput on the async MFT without a pending
+    /// HaveOutput event. The MFT keeps working afterwards (so one error only drops the frame).
+    #[test]
+    fn take_without_pending_output_is_e_unexpected() {
+        use windows::Win32::Media::MediaFoundation::{METransformHaveOutput, METransformNeedInput};
+        let (device, ctx) = d3d();
+        let mut enc = Encoder::new(&device, &ctx, 640, 360, Codec::H264, false, Profile::ConstrainedBaseline, 2_000_000, false).unwrap();
+        if enc.sync() {
+            return; // no GPU MFT here: the sync software MFT answers NEED_MORE_INPUT instead
+        }
+        assert_eq!(enc.take().unwrap_err().code(), E_UNEXPECTED);
+        let mut synth = Synth::new(640, 360);
+        let (t0, mut got) = (Instant::now(), 0);
+        while got < 3 && t0.elapsed() < Duration::from_secs(5) {
+            while let Some(t) = enc.poll_event() {
+                if t == METransformNeedInput.0 as u32 {
+                    let nv12 = capture::tex(&device, 640, 360, DXGI_FORMAT_NV12, Some(synth.draw())).unwrap();
+                    enc.feed(&nv12, got * 166_666).unwrap();
+                } else if t == METransformHaveOutput.0 as u32 {
+                    got += enc.take().unwrap().map_or(0, |_| 1);
+                    assert_eq!(enc.take().unwrap_err().code(), E_UNEXPECTED, "a second take has nothing pending");
+                }
+            }
+        }
+        assert_eq!(got, 3, "the MFT recovers after the error");
+    }
 }
