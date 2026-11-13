@@ -2,7 +2,7 @@
 //! streams the screen (1080p60, H.264) + system audio (Opus) to web viewers.
 //!
 //! native.exe --server <url> [--name N] [--monitor I] [--synth] [--audio system|tone|off]
-//!            [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps N] [--upload MBPS]
+//!            [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps N] [--upload MBPS]
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //! stderr: the log (catalog §2.9 plan-B messages included).
@@ -35,8 +35,8 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
 use capture::{Screen, Synth, FPS, MAX_H, MAX_W};
-use encode::{Encoder, Faults, Profile, E_UNEXPECTED};
-use net::{Answer, Peer, PT_H264, PT_OPUS};
+use encode::{Codec, Encoder, Faults, Profile, E_UNEXPECTED};
+use net::{Answer, Peer, PT_OPUS};
 
 const MODE: &str = "1080p60";
 const DEFAULT_KBPS: u32 = 8000; // server/topology.js MODES['1080p60']
@@ -49,6 +49,7 @@ struct Args {
     synth: bool,
     audio: String,
     profile: Profile,
+    codec: Codec,
     software: bool,
     kbps: u32,
     upload_mbps: f64,
@@ -57,12 +58,17 @@ struct Args {
     render: ui::Render,
     bench: Option<u64>,
     watch: Option<String>,
+    // Filho da janela: stdin fechado = pai morreu (inclusive à força), então encerra.
+    exit_on_eof: bool,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
+const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, watch: None };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, watch: None, exit_on_eof: false };
+    if let Ok(v) = std::env::var("SP2P_CODEC") {
+        a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
+    }
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{k} precisa de um valor\n{USAGE}"));
         match k.as_str() {
@@ -78,10 +84,15 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--watch" => a.watch = Some(val()?),
             "--bench" => a.bench = Some(val()?.parse().map_err(|_| "--bench: segundos")?),
             "--synth" => a.synth = true,
+            "--exit-on-stdin-eof" => a.exit_on_eof = true,
             "--audio" => a.audio = val()?.to_string(),
             "--profile" => {
                 let v = val()?;
                 a.profile = Profile::parse(&v).ok_or_else(|| format!("--profile inválido: {v}"))?
+            }
+            "--codec" => {
+                let v = val()?;
+                a.codec = Codec::parse(&v).ok_or_else(|| format!("--codec inválido: {v}"))?
             }
             "--encoder" => a.software = val()? == "software",
             "--kbps" => a.kbps = val()?.parse().ok().filter(|&k: &u32| (100..=100_000).contains(&k)).ok_or("--kbps: 100–100000")?,
@@ -144,15 +155,22 @@ fn d3d() -> (ID3D11Device, ID3D11DeviceContext) {
 }
 
 /// Hardware MFT first; without one, the Microsoft software MFT (catalog §2.9 "sem GPU").
-fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, software: bool, profile: Profile, bps: u32) -> Encoder {
+/// Formats other than H.264 exist only on the GPU: if that MFT fails, H.264 takes over.
+fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bps: u32) -> Encoder {
     let no_hw = std::env::var("SP2P_TEST_NO_HW").is_ok();
+    if codec != Codec::H264 {
+        match Encoder::new(device, ctx, w, h, codec, false, profile, bps, false) {
+            Ok(e) => return e,
+            Err(e) => eprintln!("aviso: este PC não codifica {} ({e}); usando H.264", codec.label()),
+        }
+    }
     if !software {
-        match Encoder::new(device, ctx, w, h, false, profile, bps, no_hw) {
+        match Encoder::new(device, ctx, w, h, Codec::H264, false, profile, bps, no_hw) {
             Ok(e) => return e,
             Err(e) => eprintln!("aviso: Sua placa de vídeo não codifica vídeo ({e}). A transmissão vai usar mais processador (MFT H.264 de software)."),
         }
     }
-    Encoder::new(device, ctx, w, h, true, profile, bps, false).unwrap_or_else(|e| {
+    Encoder::new(device, ctx, w, h, Codec::H264, true, profile, bps, false).unwrap_or_else(|e| {
         eprintln!("erro: nem o codificador H.264 de software abriu: {e}");
         std::process::exit(1);
     })
@@ -213,8 +231,20 @@ fn main() {
         Source::Synth(s, _) => (s.w, s.h),
     };
     let mut profile = args.profile;
-    let mut enc = make_encoder(&device, &ctx, w, h, args.software, profile, args.kbps * 1000);
-    eprintln!("codificador: {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.name, args.kbps, profile.level_id());
+    let probed = encode::probe();
+    eprintln!("formatos deste PC: {}", probed.iter().map(|(c, n)| format!("{} ({n})", c.label())).collect::<Vec<_>>().join(", "));
+    // ponytail: the software MFT is H.264 only; --encoder software forces H.264.
+    let mut offered: Vec<Codec> = probed.iter().map(|p| p.0).filter(|&c| !args.software || c == Codec::H264).collect();
+    let (want, mut notice) = encode::pick(args.codec, &offered);
+    let mut enc = make_encoder(&device, &ctx, w, h, want, args.software, profile, args.kbps * 1000);
+    if enc.codec != want {
+        offered.retain(|&c| c != want);
+        notice = Some(format!("este PC não codifica {}; usando H.264", want.label()));
+    }
+    if let Some(n) = &notice {
+        eprintln!("aviso: {n}");
+    }
+    eprintln!("codificador: {} {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.codec.label(), enc.name, args.kbps, profile.level_id());
     let mut audio = audio::Audio::new(&args.audio);
 
     let sock = net::bind().unwrap_or_else(|e| {
@@ -231,6 +261,7 @@ fn main() {
     let device_id = device_id();
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
+    let exit_on_eof = args.exit_on_eof;
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if let Ok(v) = serde_json::from_str(&line) {
@@ -238,6 +269,9 @@ fn main() {
                     break;
                 }
             }
+        }
+        if exit_on_eof {
+            std::process::exit(0);
         }
     });
 
@@ -304,7 +338,7 @@ fn main() {
                 }
                 "child" => {
                     let id = m["id"].as_str().unwrap_or_default().to_string();
-                    let (p, data) = Peer::offer(&id, addr, profile);
+                    let (p, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
                     signaling.send(json!({"type": "signal", "to": id, "data": data}));
                     eprintln!("espectador {}: oferta enviada", &id[..id.len().min(6)]);
                     peers.insert(id, p);
@@ -317,6 +351,25 @@ fn main() {
                     let Some(p) = peers.get_mut(&from) else { continue };
                     if let Answer::Refused(why) = p.signal(&m["data"]) {
                         let was = p.profile;
+                        if p.codec != Codec::H264 {
+                            // One encoder for everyone: this viewer does not decode the chosen
+                            // format, so all fall back to H.264, which every browser decodes.
+                            let n = format!("espectador não decodifica {}; usando H.264", p.codec.label());
+                            eprintln!("aviso: {n} ({why})");
+                            live.push(json!({"event": "fallback", "from": p.codec.label(), "to": "H.264", "atMs": start.elapsed().as_millis() as u64}));
+                            notice = Some(n);
+                            let (bps, sw) = (enc.bitrate, args.software);
+                            drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, Codec::H264, sw, profile, bps)));
+                            need_input = 0;
+                            fed_at.clear();
+                            let ids: Vec<String> = peers.keys().cloned().collect();
+                            for id in ids {
+                                let (np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
+                                signaling.send(json!({"type": "signal", "to": id, "data": data}));
+                                peers.insert(id, np);
+                            }
+                            continue;
+                        }
                         if was == Profile::ConstrainedBaseline {
                             eprintln!("espectador {}: recusou H.264 42e01f ({why}); desistindo dele", &from[..from.len().min(6)]);
                             peers.remove(&from);
@@ -327,12 +380,12 @@ fn main() {
                         eprintln!("espectador {}: formato recusado ({:06x}: {why}), usando H.264 42e01f", &from[..from.len().min(6)], was.level_id());
                         if profile != Profile::ConstrainedBaseline {
                             profile = Profile::ConstrainedBaseline;
-                            let (sw, bps) = (enc.software, enc.bitrate);
-                            drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, sw, profile, bps)));
+                            let (sw, bps, codec) = (enc.software, enc.bitrate, enc.codec);
+                            drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, codec, sw, profile, bps)));
                             need_input = 0;
                             fed_at.clear();
                         }
-                        let (np, data) = Peer::offer(&from, addr, profile);
+                        let (np, data) = Peer::offer(&from, addr, enc.codec, profile, &offered);
                         signaling.send(json!({"type": "signal", "to": from, "data": data}));
                         peers.insert(from, np);
                         live.push(json!({"event": "fallback", "from": format!("{:06x}", was.level_id()), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
@@ -353,7 +406,7 @@ fn main() {
         while let Ok(v) = cmd_rx.try_recv() {
             match v["cmd"].as_str().unwrap_or_default() {
                 "stats" => out(json!({"stats": {
-                    "w": w, "h": h, "encoder": enc.name, "software": enc.software, "profile": format!("{:06x}", profile.level_id()),
+                    "w": w, "h": h, "encoder": enc.name, "codec": enc.codec.label(), "offered": offered.iter().map(|c| c.label()).collect::<Vec<_>>(), "notice": notice, "software": enc.software, "profile": format!("{:06x}", profile.level_id()),
                     "bitrate": enc.bitrate, "captured": c.captured, "encoded": c.encoded, "bytes": c.bytes, "keys": c.keys,
                     "dropped": c.dropped, "faults": c.faults, "recreates": c.recreates,
                     "skipped": match &source { Source::Screen(s) => s.skipped, _ => 0 },
@@ -453,9 +506,9 @@ fn main() {
             c.dropped += 1;
             if faults.hit(Instant::now()) {
                 eprintln!("aviso: O codificador falhou, reiniciando ({e})");
-                let (sw, bps) = (enc.software, enc.bitrate);
+                let (sw, bps, codec) = (enc.software, enc.bitrate, enc.codec);
                 let t = Instant::now();
-                drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, sw, profile, bps)));
+                drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, codec, sw, profile, bps)));
                 need_input = 0;
                 fed_at.clear();
                 c.recreates += 1;
@@ -485,8 +538,9 @@ fn main() {
             last_out = now;
             let rtp = MediaTime::new((ts as u64) * 9 / 1000, Frequency::NINETY_KHZ); // 100 ns → 90 kHz
             for p in peers.values_mut().filter(|p| p.connected) {
-                if let Some(wr) = p.rtc.writer(p.video) {
-                    let _ = wr.write(PT_H264.into(), now, rtp, data.clone());
+                if let (Some(pt), true) = (p.pt(), p.codec == enc.codec) {
+                    let wr = p.rtc.writer(p.video).expect("pt() found the writer");
+                    let _ = wr.write(pt, now, rtp, data.clone());
                 }
             }
         }
@@ -569,7 +623,7 @@ fn main() {
         for id in retry {
             let tries = peers[&id].tries + 1;
             eprintln!("espectador {}: refazendo a conexão (tentativa {tries})", &id[..id.len().min(6)]);
-            let (mut np, data) = Peer::offer(&id, addr, profile);
+            let (mut np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
             np.tries = tries;
             signaling.send(json!({"type": "signal", "to": id, "data": data}));
             peers.insert(id, np);
