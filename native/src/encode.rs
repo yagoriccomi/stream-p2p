@@ -132,6 +132,11 @@ pub fn probe() -> Vec<(Codec, String)> {
     }
 }
 
+/// Catalog §2.9 "formato sem suporte": the notice, in the window and in the stats.
+pub fn unsupported(c: Codec) -> String {
+    format!("Seu PC não consegue enviar {}. Mudamos para H.264.", c.label())
+}
+
 /// What to encode given the user's `chosen` format and what this PC does, plus the notice for
 /// the UI/log when it falls back [a005#1]. ponytail: VP8/VP9 only with a GPU MFT (rare); libvpx
 /// needs vcpkg on MSVC, add it when a viewer needs VP8/VP9 from a PC without one.
@@ -139,7 +144,7 @@ pub fn pick(chosen: Codec, available: &[Codec]) -> (Codec, Option<String>) {
     if available.contains(&chosen) {
         (chosen, None)
     } else {
-        (Codec::H264, Some(format!("este PC não codifica {}; usando H.264", chosen.label())))
+        (Codec::H264, Some(unsupported(chosen)))
     }
 }
 
@@ -401,7 +406,7 @@ mod tests {
         assert_eq!(Codec::parse("mpeg2"), None);
         assert_eq!(pick(Codec::H265, &[Codec::H264, Codec::H265]), (Codec::H265, None));
         let (c, why) = pick(Codec::Vp8, &[Codec::H264]);
-        assert_eq!((c, why.as_deref()), (Codec::H264, Some("este PC não codifica VP8; usando H.264")));
+        assert_eq!((c, why.as_deref()), (Codec::H264, Some("Seu PC não consegue enviar VP8. Mudamos para H.264.")));
         assert!(probe().iter().any(|(c, _)| *c == Codec::H264), "H.264 always (software MFT)");
     }
 

@@ -246,7 +246,7 @@ fn main() {
     });
     if enc.codec != want {
         offered.retain(|&c| c != want);
-        notice = Some(format!("este PC não codifica {}; usando H.264", want.label()));
+        notice = Some(encode::unsupported(want));
     }
     if let Some(n) = &notice {
         eprintln!("aviso: {n}");
@@ -338,6 +338,10 @@ fn main() {
                     if first {
                         if let Some(c) = &code {
                             println!("Convite: {}", ws::invite(&args.server, c));
+                            if let Some(n) = &notice {
+                                // ponytail: no format setting in the window yet, so no shortcut to it; add with the picker.
+                                println!("Aviso: {n}");
+                            }
                             if no_gpu {
                                 // ponytail: hint only, no button; the presenter is fixed at 1080p60. Add a shortcut when the window picks the mode.
                                 println!("Aviso: {NO_GPU}");
