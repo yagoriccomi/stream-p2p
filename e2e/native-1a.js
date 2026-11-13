@@ -124,8 +124,11 @@ async function round(n) {
   nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
   let invite = null;
   const waiting = [];
+  let partial = ''; // a long stats line arrives in several chunks
   nat.stdout.on('data', (d) => {
-    for (const line of String(d).split(/\r?\n/).filter(Boolean)) {
+    const lines = (partial + d).split(/\r?\n/);
+    partial = lines.pop();
+    for (const line of lines.filter(Boolean)) {
       const m = line.match(/^Convite: (\S+)/);
       if (m) invite = m[1];
       else if (line.startsWith('{')) waiting.shift()?.(JSON.parse(line).stats);
