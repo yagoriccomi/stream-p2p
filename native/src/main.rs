@@ -11,6 +11,7 @@ mod capture;
 mod encode;
 mod net;
 mod sysaudio;
+mod turn;
 mod ws;
 
 use std::collections::HashMap;
@@ -202,6 +203,8 @@ fn main() {
         std::process::exit(2);
     });
     let device_id = device_id();
+    let turn_rx = turn::watch(args.server.clone());
+    let mut relays = turn::Relays::new();
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
@@ -277,7 +280,7 @@ fn main() {
                 }
                 "child" => {
                     let id = m["id"].as_str().unwrap_or_default().to_string();
-                    let (p, data) = Peer::offer(&id, addr, profile);
+                    let (p, data) = Peer::offer(&id, addr, &relays.candidates(), profile);
                     signaling.send(json!({"type": "signal", "to": id, "data": data}));
                     eprintln!("espectador {}: oferta enviada", &id[..id.len().min(6)]);
                     peers.insert(id, p);
@@ -305,7 +308,7 @@ fn main() {
                             need_input = 0;
                             fed_at.clear();
                         }
-                        let (np, data) = Peer::offer(&from, addr, profile);
+                        let (np, data) = Peer::offer(&from, addr, &relays.candidates(), profile);
                         signaling.send(json!({"type": "signal", "to": from, "data": data}));
                         peers.insert(from, np);
                         live.push(json!({"event": "fallback", "from": format!("{:06x}", was.level_id()), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
@@ -491,12 +494,18 @@ fn main() {
 
         // ── network ──
         let mut timeout = Instant::now() + Duration::from_millis(50);
-        let drain = |p: &mut Peer, want_key: &mut bool| -> Instant {
+        if let Ok(servers) = turn_rx.try_recv() {
+            relays.add(servers);
+        }
+        relays.tick();
+        let drain = |p: &mut Peer, want_key: &mut bool, relays: &mut turn::Relays| -> Instant {
             loop {
                 match p.rtc.poll_output() {
                     Ok(Output::Timeout(t)) => return t,
                     Ok(Output::Transmit(t)) => {
-                        let _ = sock.send_to(&t.contents, t.destination);
+                        if !relays.send(t.source, t.destination, &t.contents) {
+                            let _ = sock.send_to(&t.contents, t.destination);
+                        }
                     }
                     Ok(Output::Event(Event::Connected)) => {
                         p.connected = true;
@@ -518,7 +527,7 @@ fn main() {
             }
         };
         for p in peers.values_mut() {
-            timeout = timeout.min(drain(p, &mut want_key));
+            timeout = timeout.min(drain(p, &mut want_key, &mut relays));
         }
         while let Ok((n, from)) = sock.recv_from(&mut buf) {
             busy = true;
@@ -529,12 +538,21 @@ fn main() {
                 }
             }
         }
+        while let Some((source, destination, data)) = relays.recv() {
+            busy = true;
+            if let Ok(contents) = data.as_slice().try_into() {
+                let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination, contents });
+                if let Some(p) = peers.values_mut().find(|p| p.rtc.accepts(&input)) {
+                    let _ = p.rtc.handle_input(input);
+                }
+            }
+        }
         let now = Instant::now();
         for p in peers.values_mut() {
             if now >= timeout || busy {
                 let _ = p.rtc.handle_input(Input::Timeout(now));
             }
-            drain(p, &mut want_key);
+            drain(p, &mut want_key, &mut relays);
         }
 
         // ── re-offer to viewers that never connected or dropped (web/stream.js recover) ──
@@ -542,7 +560,7 @@ fn main() {
         for id in retry {
             let tries = peers[&id].tries + 1;
             eprintln!("espectador {}: refazendo a conexão (tentativa {tries})", &id[..id.len().min(6)]);
-            let (mut np, data) = Peer::offer(&id, addr, profile);
+            let (mut np, data) = Peer::offer(&id, addr, &relays.candidates(), profile);
             np.tries = tries;
             signaling.send(json!({"type": "signal", "to": id, "data": data}));
             peers.insert(id, np);
