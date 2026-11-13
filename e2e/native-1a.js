@@ -8,10 +8,12 @@
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
+// --relay: slice 5. Local pion TURN (~/go/bin/simple.exe, as e2e/netsim.js) in /ice.json, presenter
+// with SP2P_RELAY_ONLY=1 and the viewer with iceTransportPolicy 'relay': every byte crosses the TURN.
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
@@ -20,8 +22,11 @@ const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
-  'measure-ms': { type: 'string', default: '10000' },
+  'measure-ms': { type: 'string', default: '10000' }, relay: { type: 'boolean', default: false },
 } });
+const TURN_BIN = process.env.NETSIM_TURN_BIN ?? path.join(homedir(), 'go', 'bin', 'simple.exe');
+const TURN_PORT = 3478 + Math.floor(Math.random() * 400);
+if (opt.relay && !existsSync(TURN_BIN)) throw new Error(`TURN não encontrado em ${TURN_BIN}`);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
 const PORT = 3990 + Math.floor(Math.random() * 9);
@@ -102,10 +107,12 @@ const maxGap = (frames, from, to) => {
 };
 
 async function round(n) {
-  const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e'], { stdio: 'ignore', windowsHide: true }) : null;
+  const iceEnv = opt.relay ? { TURN_URLS: `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
+  const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT, ...iceEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
   const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth'])];
-  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}) };
+  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
   nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
@@ -133,6 +140,7 @@ async function round(n) {
     const page = (await browser.pages())[0] ?? await browser.newPage();
     await page.setViewport({ width: 1280, height: 800 });
     await page.evaluateOnNewDocument(PAGE_HOOKS);
+    if (opt.relay) await page.evaluateOnNewDocument(() => { const N = window.RTCPeerConnection; window.RTCPeerConnection = class extends N { constructor(cfg = {}, ...r) { super({ ...cfg, iceTransportPolicy: 'relay' }, ...r); } }; });
     const browserVersion = await browser.version();
     const t0 = Date.now();
     await page.goto(`${invite}&name=Espectador&auto=1`);
@@ -220,6 +228,7 @@ async function round(n) {
     nat.stdin.end();
     nat.kill();
     server.kill();
+    turn?.kill();
     await sleep(500);
     rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 });
   }
