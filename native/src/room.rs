@@ -2,6 +2,8 @@
 //! (server/index.js 'chat' | 'rename' | 'passTurn' | 'mod'). O filho (main.rs) é dono do WS:
 //!   stdin  `{"cmd":"chat","text"}` | `{"cmd":"rename","name"}` | `{"cmd":"passTurn","id"}`
 //!          | `{"cmd":"mod","action":"muteForAll"|"kick"|"ban","id"}`
+//!          | `{"cmd":"requestTurn"|"cancelRequest"}` | `{"cmd":"declineRequest","id"}` (slice 15b)
+//!          | `{"cmd":"pause","paused"}` | `{"cmd":"startStream"}` (main.rs: they touch the encoder)
 //!   stdout `Evento: {mensagem do servidor}` (session ganha "me"); o prefixo não começa com `{`,
 //!          então os harnesses que leem `{"stats":..}` não mudam.
 //! A janela (ui.rs) monta a lista de pessoas com a mesma matriz CAN de server/session.js.
@@ -22,6 +24,8 @@ pub fn to_ws(v: &Value) -> Option<Value> {
         // The server validates (empty, 24 chars, taken) and answers an error the window shows.
         "rename" => Some(json!({"type": "rename", "name": s("name")?.trim()})),
         "passTurn" => Some(json!({"type": "passTurn", "id": s("id")?})),
+        "requestTurn" | "cancelRequest" => Some(json!({"type": v["cmd"]})),
+        "declineRequest" => Some(json!({"type": "declineRequest", "id": s("id")?})),
         "mod" => {
             // ponytail: promote/demote/transferOwner (owner-only, rare) stay on the web for now.
             let (action, id) = (s("action")?, s("id")?);
@@ -39,7 +43,7 @@ pub fn event(m: &Value, me: &str) -> Option<String> {
             m["me"] = json!(me);
             Some(format!("Evento: {m}"))
         }
-        "chat" | "error" | "notice" | "forceMute" | "ended" => Some(format!("Evento: {m}")),
+        "chat" | "error" | "notice" | "forceMute" | "ended" | "yourTurn" => Some(format!("Evento: {m}")),
         _ => None,
     }
 }
@@ -77,6 +81,48 @@ pub fn people(s: &Value, me: &str, vol: impl Fn(&str) -> f32) -> Vec<Person> {
         .collect()
 }
 
+/// The turn controls of the web footer and request banner (web/app.js renderFooter/renderRequest).
+#[derive(Debug, Default, PartialEq)]
+pub struct Turn {
+    /// Footer button: "" (hidden: I am presenting) | "Transmitir" | "Transmitir agora" | "Pedir a vez" | "Cancelar pedido".
+    pub label: &'static str,
+    /// Its command: "startStream" | "requestTurn" | "cancelRequest".
+    pub action: &'static str,
+    pub presenting: bool,
+    pub paused: bool,
+    /// "Ana pediu a vez (+1 na fila)." for who may approve, else "".
+    pub banner: String,
+    pub next: String,
+}
+
+pub fn turn(s: &Value, me: &str, now_ms: u64) -> Turn {
+    let presenter = s["presenterId"].as_str();
+    let grant = s["grant"]["id"].as_str().filter(|_| s["grant"]["until"].as_u64().unwrap_or(0) > now_ms);
+    let queue: Vec<&str> = s["queue"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let presenting = presenter == Some(me);
+    let (label, action) = if presenting {
+        ("", "")
+    } else if presenter.is_none() && grant.is_none_or(|g| g == me) {
+        (if grant == Some(me) { "Transmitir agora" } else { "Transmitir" }, "startStream")
+    } else if queue.contains(&me) {
+        ("Cancelar pedido", "cancelRequest")
+    } else {
+        ("Pedir a vez", "requestTurn")
+    };
+    // CAN.approveRequest = CAN.passTurn (server/session.js): staff, or the presenter when allowed.
+    let role = s["members"].as_array().into_iter().flatten().find(|m| m["id"] == me).and_then(|m| m["role"].as_str());
+    let may = matches!(role, Some("owner" | "mod")) || (presenting && s["settings"]["presenterCanPass"].as_bool().unwrap_or(false));
+    let next = queue.iter().find(|&&q| q != me).map(|q| q.to_string()).unwrap_or_default();
+    let banner = if next.is_empty() || !may {
+        String::new()
+    } else {
+        let name = s["members"].as_array().into_iter().flatten().find(|m| m["id"] == next.as_str()).and_then(|m| m["name"].as_str()).unwrap_or("Alguém");
+        let more = if queue.len() > 1 { format!(" (+{} na fila)", queue.len() - 1) } else { String::new() };
+        format!("{name} pediu a vez{more}.")
+    };
+    Turn { label, action, presenting, paused: presenting && s["presenterState"]["paused"].as_bool().unwrap_or(false), banner, next }
+}
+
 /// One line of the chat log. ponytail: no HH:MM like the web (needs the local time zone).
 pub fn chat_line(m: &Value) -> String {
     format!("{}: {}", m["name"].as_str().unwrap_or_default(), m["text"].as_str().unwrap_or_default())
@@ -88,6 +134,7 @@ pub fn status(m: &Value) -> Option<String> {
     Some(match m["type"].as_str()? {
         "error" if m["op"] == "rename" => format!("Não deu para trocar o apelido: {reason}"),
         "error" | "notice" | "ended" => reason.to_string(),
+        "yourTurn" => "Sua vez de transmitir. Você tem 1 minuto para começar.".into(),
         "forceMute" => format!("{} silenciou seu microfone para todos. Você pode ligar de novo quando quiser.", m["by"].as_str().unwrap_or("?")),
         _ => return None,
     })
@@ -145,5 +192,30 @@ mod tests {
         assert_eq!(status(&json!({"type": "error", "op": "rename", "reason": "x"})).unwrap(), "Não deu para trocar o apelido: x");
         assert!(status(&json!({"type": "forceMute", "by": "Ana"})).unwrap().starts_with("Ana silenciou"));
         assert_eq!(status(&json!({"type": "session"})), None);
+        assert!(status(&json!({"type": "yourTurn"})).unwrap().starts_with("Sua vez de transmitir"));
+    }
+
+    #[test]
+    fn turn_matches_web_footer_and_banner() {
+        assert_eq!(to_ws(&json!({"cmd": "requestTurn"})), Some(json!({"type": "requestTurn"})));
+        assert_eq!(to_ws(&json!({"cmd": "cancelRequest"})), Some(json!({"type": "cancelRequest"})));
+        assert_eq!(to_ws(&json!({"cmd": "declineRequest", "id": "x"})), Some(json!({"type": "declineRequest", "id": "x"})));
+        let members = json!([{"id": "own", "name": "Dono", "role": "owner"}, {"id": "a", "name": "Ana", "role": "member"}, {"id": "b", "name": "Bia", "role": "member"}]);
+        let s = |p: Value, q: Value, g: Value| json!({"presenterId": p, "queue": q, "grant": g, "members": members, "settings": {"presenterCanPass": true}, "presenterState": {"paused": true}});
+        // someone else live: ask; asked: cancel; the owner sees the banner with the queue size
+        let live = s(json!("a"), json!(["b", "own"]), Value::Null);
+        assert_eq!((turn(&live, "b", 0).label, turn(&live, "b", 0).action), ("Cancelar pedido", "cancelRequest"));
+        let o = turn(&live, "own", 0);
+        assert_eq!((o.label, o.banner.as_str(), o.next.as_str()), ("Cancelar pedido", "Bia pediu a vez (+1 na fila).", "b"));
+        let p = turn(&live, "a", 0);
+        assert_eq!((p.label, p.presenting, p.paused, p.banner.as_str()), ("", true, true, "Bia pediu a vez (+1 na fila)."));
+        assert_eq!(turn(&s(json!("a"), json!([]), Value::Null), "b", 0).label, "Pedir a vez");
+        assert_eq!(turn(&s(json!("a"), json!(["own"]), Value::Null), "b", 0).banner, "", "members don't approve");
+        // nobody live: start; a live grant to someone else means ask; mine means start now; expired is free
+        let g = |id: &str, until: u64| s(Value::Null, json!([]), json!({"id": id, "until": until}));
+        assert_eq!(turn(&g("a", 10), "b", 5).label, "Pedir a vez");
+        assert_eq!(turn(&g("b", 10), "b", 5).label, "Transmitir agora");
+        assert_eq!(turn(&g("a", 10), "b", 50).label, "Transmitir");
+        assert!(!turn(&g("a", 10), "b", 50).paused);
     }
 }

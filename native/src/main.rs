@@ -7,6 +7,7 @@
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //! stderr: the log (catalog §2.9 plan-B messages included).
 //!   {"cmd":"chat"|"rename"|"passTurn"|"mod",..} and `Evento: <json>` lines on stdout (slice 6b, room.rs)
+//!   {"cmd":"requestTurn"|"cancelRequest"|"declineRequest"|"startStream"} | {"cmd":"pause","paused"} (slice 15b)
 //!   {"cmd":"voice","mic"?,"ptt"?,"pttDown"?,"deaf"?,"volume"?:{"id","v"},"master"?,"out"?} (slice 6/15b, voice.rs)
 //! --voice mic|tone|off: the session voice mesh (default mic); --voice-aec off: Raw mic, no AEC/NS.
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
@@ -258,6 +259,14 @@ fn main() {
     let mut me = String::new();
     let mut code: Option<String> = None;
     let mut start_sent = false;
+    let start_msg = json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": "monitor", "latency": "auto"});
+    // Paused (web video.setPaused): black frames on the same track, no renegotiation.
+    let mut paused = false;
+    let black = {
+        let mut f = vec![16u8; (w * h) as usize]; // NV12 black: Y 16, UV 128
+        f.resize((w * h * 3 / 2) as usize, 128);
+        capture::tex(&device, w, h, DXGI_FORMAT_NV12, Some(&f)).expect("black frame")
+    };
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut need_input = 0u32;
     let mut want_key = false;
@@ -318,7 +327,7 @@ fn main() {
                     }
                     if !start_sent && s["presenterId"].as_str() != Some(me.as_str()) {
                         start_sent = true;
-                        signaling.send(json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": "monitor", "latency": "auto"}));
+                        signaling.send(start_msg.clone());
                         eprintln!("transmissão: iniciada ({MODE})");
                     }
                 }
@@ -397,10 +406,20 @@ fn main() {
                     live.push(json!({"cmd": "bitrate", "kbps": kbps, "ok": r.is_ok(), "error": r.err(), "applyMs": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
                 }
                 "fault" => inject += v["n"].as_u64().unwrap_or(1) as u32,
-                "chat" | "rename" | "passTurn" | "mod" => {
+                "chat" | "rename" | "passTurn" | "mod" | "requestTurn" | "cancelRequest" | "declineRequest" => {
                     if let Some(w) = room::to_ws(&v) {
                         signaling.send(w);
                     }
+                }
+                // The turn came back (granted or free): same request as the first start.
+                "startStream" => {
+                    paused = false;
+                    signaling.send(start_msg.clone());
+                }
+                "pause" => {
+                    paused = v["paused"].as_bool().unwrap_or(!paused);
+                    want_key = true; // viewers see the change at once
+                    signaling.send(json!({"type": "streamState", "paused": paused}));
                 }
                 "voice" => {
                     let was = vc.mic;
@@ -466,7 +485,7 @@ fn main() {
                 }
             }
         };
-        if let Some(nv12) = nv12 {
+        if let Some(nv12) = nv12.map(|f| if paused { black.clone() } else { f }) {
             busy = true;
             c.captured += 1;
             if want_key && last_key.elapsed() >= KEY_MIN_GAP {

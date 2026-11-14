@@ -130,7 +130,15 @@ slint::slint! {
         callback volume(string, float);
         callback send-chat();
         callback rename();
-        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban", target id
+        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "declineRequest", target id;
+                                      // "requestTurn" | "cancelRequest" | "startStream" | "pause", ""
+        // Turn (slice 15b, room::turn): footer button, presenter's pause, request banner.
+        in property <string> turn-label;
+        in property <string> turn-action;
+        in property <bool> presenting;
+        in property <bool> paused;
+        in property <string> req-text;
+        in property <string> req-id;
         out property <length> preview-x: preview.absolute-position.x;
         out property <length> preview-y: preview.absolute-position.y;
         init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
@@ -255,6 +263,31 @@ slint::slint! {
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
+                // web .request: violet-soft with a violet-border edge
+                if root.req-text != "": Rectangle {
+                    background: #22103d;
+                    border-width: 1px;
+                    border-color: #9a3dff;
+                    border-radius: 12px;
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text { text: root.req-text; color: #f2f2f4; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; accessible-role: text; }
+                        PrimaryButton { min-width: 120px; text: "Passar a vez"; clicked => { root.act("passTurn", root.req-id); } }
+                        Button { text: "Agora não"; clicked => { root.act("declineRequest", root.req-id); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.turn-label != "": Button { text: root.turn-label; clicked => { root.act(root.turn-action, ""); } }
+                    if root.presenting: Button {
+                        text: root.paused ? "Retomar" : "Pausar";
+                        accessible-label: root.paused ? "Retomar" : "Pausar";
+                        accessible-checkable: true;
+                        accessible-checked: root.paused;
+                        clicked => { root.act("pause", ""); }
+                    }
+                }
                 Text { text: "Mixer"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
                 HorizontalLayout {
                     spacing: 8px;
@@ -801,11 +834,27 @@ fn render_people(a: &App) {
     a.set_people(std::rc::Rc::new(slint::VecModel::from(rows)).into());
 }
 
+/// ponytail: redrawn per session snapshot only; an expired grant shows "Transmitir agora" until the next one.
+fn render_turn(a: &App) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let t = SESSION.with(|s| {
+        let (s, me) = &*s.borrow();
+        crate::room::turn(s, me, now)
+    });
+    a.set_turn_label(t.label.into());
+    a.set_turn_action(t.action.into());
+    a.set_presenting(t.presenting);
+    a.set_paused(t.paused);
+    a.set_req_text(t.banner.into());
+    a.set_req_id(t.next.into());
+}
+
 /// A server message the child forwarded (`Evento: {..}`, room.rs).
 fn on_event(a: &App, m: serde_json::Value) {
     match m["type"].as_str().unwrap_or_default() {
         "session" => {
             SESSION.with(|s| *s.borrow_mut() = (m["session"].clone(), m["me"].as_str().unwrap_or_default().into()));
+            render_turn(a);
             return render_people(a);
         }
         "chat" => {
@@ -1016,7 +1065,9 @@ pub fn run(args: &Args) {
         app.on_act(move |action, id| {
             if let Some(c) = child.borrow_mut().as_mut() {
                 let v = match action.as_str() {
-                    "passTurn" => json!({"cmd": "passTurn", "id": id.as_str()}),
+                    "passTurn" | "declineRequest" => json!({"cmd": action.as_str(), "id": id.as_str()}),
+                    "requestTurn" | "cancelRequest" | "startStream" => json!({"cmd": action.as_str()}),
+                    "pause" => json!({"cmd": "pause"}), // the child flips its own state
                     a => json!({"cmd": "mod", "action": a, "id": id.as_str()}),
                 };
                 cmd(c, v);
