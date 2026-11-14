@@ -54,11 +54,11 @@ impl Audio {
                         let mut wait = Duration::from_secs(1);
                         loop {
                             std::thread::sleep(wait);
+                            wait = (wait * 2).min(RETRY_MAX);
                             match start() {
                                 Ok(s) => return drop(tx.send(s)),
                                 Err(e) => eprintln!("áudio: ainda sem acesso ({e}); de novo em {} s", wait.as_secs()),
                             }
-                            wait = (wait * 2).min(RETRY_MAX);
                         }
                     });
                     Source::Off
