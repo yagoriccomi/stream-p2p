@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -31,8 +31,29 @@ const ALLOC_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_millis(250);
 /// Datagrams dropped by STALE, all TCP/TLS allocations (stats "turn.stale").
 pub static STALE_DROPS: AtomicU64 = AtomicU64::new(0);
-/// Test hook: SP2P_TURN_FAIL=all blocks every transport until {"cmd":"heal"}.
-pub static FAIL: AtomicBool = AtomicBool::new(false);
+/// Test hook: transports blocked until {"cmd":"heal"}, one bit per Kind (see fail_mask).
+pub static FAIL: AtomicU8 = AtomicU8::new(0);
+
+/// SP2P_TURN_FAIL: "all" or a list like "udp,tcp" (e2e --relay-tls forces TLS this way).
+pub fn fail_mask(v: &str) -> u8 {
+    v.split(',').map(|k| match k.trim() {
+        "all" => 7,
+        "udp" => 1,
+        "tcp" => 2,
+        "tls" => 4,
+        _ => 0,
+    }).fold(0, |a, b| a | b)
+}
+
+/// TLS connector. SP2P_TEST_TURN_CA (PEM path, e2e only) adds a test root; validation stays on.
+fn tls_connector() -> Result<native_tls::TlsConnector, String> {
+    let mut b = native_tls::TlsConnector::builder();
+    if let Ok(p) = std::env::var("SP2P_TEST_TURN_CA") {
+        let pem = std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?;
+        b.add_root_certificate(native_tls::Certificate::from_pem(&pem).map_err(|e| e.to_string())?);
+    }
+    b.build().map_err(|e| e.to_string())
+}
 /// Catalog §2.9 notice, printed as "Aviso: ..." when UDP, TCP and TLS all failed and a viewer
 /// still does not connect.
 pub const WARNING: &str = "Não foi possível conectar pelo servidor de apoio. Pode ser firewall ou rede da empresa.";
@@ -200,7 +221,7 @@ struct Alloc {
 }
 
 fn open(t: &Target, user: &str, pass: &str, ip: std::net::IpAddr) -> Option<(TurnClient, Io, SocketAddr)> {
-    if FAIL.load(Relaxed) {
+    if FAIL.load(Relaxed) & (1 << t.kind as u8) != 0 {
         return None;
     }
     let config = TurnConfig::new(TurnCredentials::new(user, pass)); // relayed transport: UDP
@@ -222,7 +243,7 @@ fn open(t: &Target, user: &str, pass: &str, ip: std::net::IpAddr) -> Option<(Tur
     // labels the relay candidate's base (raddr), nothing is ever sent from it.
     let local = SocketAddr::new(ip, 0);
     let tls = if t.kind == Kind::Tls {
-        match native_tls::TlsConnector::new() {
+        match tls_connector() {
             Ok(c) => Some((c, t.host.clone())),
             Err(e) => {
                 eprintln!("TURN: TLS: {e}");
@@ -414,7 +435,7 @@ impl Relays {
                 self.list.push(a);
                 return;
             }
-            let why = if FAIL.load(Relaxed) { "bloqueado (SP2P_TURN_FAIL)" } else { "não abriu" };
+            let why = if FAIL.load(Relaxed) != 0 { "bloqueado (SP2P_TURN_FAIL)" } else { "não abriu" };
             self.error(format!("{} {}: {why}", t.kind.name(), t.addr));
         }
     }
@@ -652,8 +673,14 @@ mod tests {
     }
 
     /// The TCP/TLS pump round-trips bytes through TLS with a self-signed certificate.
-    /// ponytail: unit test only; a TURN-over-TLS e2e needs a TLS TURN server whose certificate the
-    /// app trusts (pion turn/v4 examples/turn-server/tls plus a test CA), add if TLS breaks in the field.
+    /// End to end: e2e/native-1a.js --relay-tls (same certificate as test CA).
+    #[test]
+    fn fail_mask_kinds() {
+        assert_eq!(fail_mask("all"), 7);
+        assert_eq!(fail_mask("udp,tcp"), 1 << Kind::Udp as u8 | 1 << Kind::Tcp as u8);
+        assert_eq!(fail_mask(""), 0);
+    }
+
     #[test]
     fn tls_pump() {
         // Test-only self-signed RSA pair (SChannel's from_pkcs8 takes RSA keys only).

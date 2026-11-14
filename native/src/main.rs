@@ -6,7 +6,7 @@
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //!   {"cmd":"retry"} (TURN again) | {"cmd":"diag"} (TURN diagnostic, no credentials) | {"cmd":"audioSettings"}
-//!   {"cmd":"heal"} clears SP2P_TURN_FAIL=all / SP2P_AUDIO_FAIL=1 (test faults)
+//!   {"cmd":"heal"} clears SP2P_TURN_FAIL=all|udp,tcp / SP2P_AUDIO_FAIL=1 (test faults)
 //! Catalog §2.9 warnings are stdout lines "Aviso: ...".
 //! stderr: the log (catalog §2.9 plan-B messages included).
 mod audio;
@@ -186,7 +186,7 @@ fn main() {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
     str0m::crypto::from_feature_flags().install_process_default();
-    turn::FAIL.store(std::env::var("SP2P_TURN_FAIL").as_deref() == Ok("all"), std::sync::atomic::Ordering::Relaxed);
+    turn::FAIL.store(turn::fail_mask(&std::env::var("SP2P_TURN_FAIL").unwrap_or_default()), std::sync::atomic::Ordering::Relaxed);
     audio::FAIL.store(std::env::var("SP2P_AUDIO_FAIL").is_ok(), std::sync::atomic::Ordering::Relaxed);
 
     let (device, ctx) = d3d();
@@ -373,7 +373,7 @@ fn main() {
                 "diag" => out(json!({"diag": relays.diagnostic()})),
                 "audioSettings" => open_audio_settings(),
                 "heal" => {
-                    turn::FAIL.store(false, std::sync::atomic::Ordering::Relaxed);
+                    turn::FAIL.store(0, std::sync::atomic::Ordering::Relaxed);
                     audio::FAIL.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
                 "fault" => inject += v["n"].as_u64().unwrap_or(1) as u32,
