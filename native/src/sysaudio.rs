@@ -47,7 +47,6 @@ enum Source {
     Mix(Option<Vec<u32>>),
 }
 
-#[allow(dead_code)] // the 1b picker lists apps with sound
 pub struct AppAudio {
     pub name: String,
     pub sound: bool,
@@ -145,7 +144,6 @@ fn session_pids(direction: &Direction, only_active: bool) -> Result<Vec<u32>, St
 
 // Apps using sound or the microphone right now, one line per executable name, without this app
 // (its WebView2 processes play the voice chat and use the mic).
-#[allow(dead_code)]
 pub fn list_sessions() -> Result<Vec<AppAudio>, String> {
     wasapi::initialize_mta().ok().map_err(|e| e.to_string())?;
     let procs = Procs::snapshot();
