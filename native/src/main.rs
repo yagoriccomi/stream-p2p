@@ -9,6 +9,7 @@
 //!     (the live source switch: same peers, new capture; the encoder reopens only on a new size)
 //!   | {"cmd":"priority","value":"quality|balanced|fps"} (what gives way when the network tightens, live)
 //!   | {"cmd":"bwe","kbps":N} (test: pretend the estimate is N; 0 = the real one again)
+//!   | {"cmd":"cap","kbps":N} (test: drop what leaves the socket above N kbps, a real tight uplink; 0 = off)
 //!   | {"cmd":"exclude","names":["Discord"]} (apps left out of the screen's sound, live; --exclude at start)
 //! stderr: the log (catalog §2.9 plan-B messages included).
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
@@ -271,6 +272,36 @@ impl Priority {
     }
 }
 
+/// Test-only tight uplink ({"cmd":"cap"}): a bottleneck queue at `bps`, 1 s deep (a home router's buffer), drops past that.
+/// ponytail: one fixed queue; loss without queuing or a shared link is untested.
+struct Uplink {
+    bps: f64,
+    free_at: Instant,
+    queue: std::collections::VecDeque<(Instant, Vec<u8>, SocketAddr)>,
+}
+
+impl Uplink {
+    fn new(kbps: u64) -> Self {
+        Uplink { bps: kbps as f64 * 1000.0, free_at: Instant::now(), queue: Default::default() }
+    }
+    fn push(&mut self, data: &[u8], to: SocketAddr) {
+        let now = Instant::now();
+        let start = self.free_at.max(now);
+        if start - now > Duration::from_millis(1000) {
+            return;
+        }
+        self.free_at = start + Duration::from_secs_f64(data.len() as f64 * 8.0 / self.bps);
+        self.queue.push_back((self.free_at, data.to_vec(), to));
+    }
+    fn flush(&mut self, sock: &std::net::UdpSocket) {
+        let now = Instant::now();
+        while self.queue.front().is_some_and(|q| q.0 <= now) {
+            let (_, data, to) = self.queue.pop_front().unwrap();
+            let _ = sock.send_to(&data, to);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counters {
     captured: u64,
@@ -337,6 +368,7 @@ fn main() {
     let mut priority = args.priority;
     let mut cap_kbps = args.kbps; // --kbps or the last "bitrate" command: BWE never goes above it
     let mut bwe_override: Option<u64> = None;
+    let mut uplink: Option<Uplink> = None;
     let mut target_fps = FPS;
     let mut next_feed = Instant::now();
     let mut degrade_at = Instant::now();
@@ -547,6 +579,7 @@ fn main() {
                     bwe_override = v["kbps"].as_u64().filter(|&k| k > 0);
                     degrade_at = Instant::now();
                 }
+                "cap" => uplink = v["kbps"].as_u64().filter(|&k| k > 0).map(Uplink::new),
                 "exclude" => {
                     let names: Vec<String> = v["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
                     live.push(json!({"cmd": "exclude", "names": names, "atMs": start.elapsed().as_millis() as u64}));
@@ -790,7 +823,7 @@ fn main() {
 
         // ── network ──
         let mut timeout = Instant::now() + Duration::from_millis(50);
-        let drain = |p: &mut Peer, want_key: &mut bool| -> Instant {
+        let mut drain = |p: &mut Peer, want_key: &mut bool| -> Instant {
             // str0m's pacer (BWE on) lets one packet out per Input::Timeout and asks for the next
             // 1 µs later; feeding that here instead of once per loop turn is what kept frames
             // queued for ~1.5 s (slice 15a). Bounded so a busy pacer can't starve capture.
@@ -806,7 +839,10 @@ fn main() {
                         let _ = p.rtc.handle_input(Input::Timeout(t.max(now)));
                     }
                     Ok(Output::Transmit(t)) => {
-                        let _ = sock.send_to(&t.contents, t.destination);
+                        match uplink.as_mut() {
+                            Some(u) => u.push(&t.contents, t.destination),
+                            None => drop(sock.send_to(&t.contents, t.destination)),
+                        }
                     }
                     Ok(Output::Event(Event::Connected)) => {
                         p.connected = true;
@@ -868,6 +904,9 @@ fn main() {
             peers.insert(id, np);
         }
 
+        if let Some(u) = uplink.as_mut() {
+            u.flush(&sock);
+        }
         if !busy {
             std::thread::sleep(Duration::from_millis(1));
         }
