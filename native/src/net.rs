@@ -44,7 +44,8 @@ pub struct Peer {
     pub video: Mid,
     pub audio: Mid,
     pub nid: String,
-    pub profile: Profile,
+    /// The H.264 profile-level-id offered (and, once answered, sent).
+    pub plid: u32,
     pending: Option<SdpPendingOffer>,
     pub offered_at: Instant,
     pub connected: bool,
@@ -62,20 +63,18 @@ pub enum Answer {
 impl Peer {
     /// New connection to `id` with an offer; returns the peer and the `signal` data to send.
     pub fn offer(id: &str, addr: SocketAddr, profile: Profile) -> (Peer, Value) {
-        Self::build(id, addr, profile, false)
+        Self::build(id, addr, profile.level_id(), false)
     }
 
-    /// A relay child (viewer.rs): RTP mode, the parent's packets go out with their payload intact.
-    /// ponytail: always offers 42e01f; the forwarded stream keeps the parent's profile, which the
-    /// H.264 decoders in Chrome/Edge and Media Foundation take anyway. Pass the parent's profile
-    /// when a strict decoder (Firefox) has to be a child.
-    pub fn relay_offer(id: &str, addr: SocketAddr) -> (Peer, Value) {
-        Self::build(id, addr, Profile::ConstrainedBaseline, true)
+    /// A relay child (viewer.rs): RTP mode, the parent's packets go out with their payload intact,
+    /// so the offer announces the parent's profile-level-id `plid` (what the stream really is).
+    pub fn relay_offer(id: &str, addr: SocketAddr, plid: u32) -> (Peer, Value) {
+        Self::build(id, addr, plid, true)
     }
 
-    fn build(id: &str, addr: SocketAddr, profile: Profile, rtp_mode: bool) -> (Peer, Value) {
+    fn build(id: &str, addr: SocketAddr, plid: u32, rtp_mode: bool) -> (Peer, Value) {
         let mut b = Rtc::builder().set_rtp_mode(rtp_mode).set_stats_interval(rtp_mode.then_some(Duration::from_secs(2))).clear_codecs().enable_opus(true, false);
-        b.codec_config().add_h264(PT_H264.into(), Some((PT_H264 + 1).into()), true, profile.level_id());
+        b.codec_config().add_h264(PT_H264.into(), Some((PT_H264 + 1).into()), true, plid);
         let mut rtc = b.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
         let mut api = rtc.sdp_api();
@@ -84,7 +83,7 @@ impl Peer {
         let (offer, pending) = api.apply().expect("offer with media");
         let nid = nid();
         let data = json!({"sdp": {"type": "offer", "sdp": offer.to_sdp_string()}, "nid": nid});
-        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0 };
+        let peer = Peer { id: id.into(), rtc, video, audio, nid, plid, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0 };
         (peer, data)
     }
 
@@ -186,6 +185,27 @@ mod tests {
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": "x"}, "nid": "other"})), Answer::Stale));
         let mdns = json!({"candidate": {"candidate": "candidate:1 1 udp 2122260223 abc.local 5000 typ host", "sdpMid": "0"}, "nid": p.nid});
         assert!(matches!(p.signal(&mdns), Answer::Ok));
+    }
+
+    /// A relay child gets the parent's profile, packetization-mode 1 and level-asymmetry-allowed;
+    /// a child taking it answers fine, one that does not is a refusal, never a panic.
+    #[test]
+    fn relay_offer_carries_parent_profile() {
+        for plid in [0x42e01f, 0x42001f, 0x4d001f, 0x64001f] {
+            let (mut p, data) = Peer::relay_offer("c1", addr(), plid);
+            let sdp = data["sdp"]["sdp"].as_str().unwrap();
+            let fmtp = format!("a=fmtp:{PT_H264} level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={plid:06x}");
+            assert!(sdp.contains(&fmtp), "{plid:06x}: {sdp}");
+            assert_eq!(sdp.matches("profile-level-id=").count(), 1, "only the parent's profile");
+            assert_eq!(p.plid, plid);
+            let ans = answer_from(&data, plid);
+            assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": ans}, "nid": p.nid})), Answer::Ok), "{plid:06x}");
+        }
+        // A baseline-only child facing main: str0m answers without H.264, or with the m-line off.
+        let (mut p, data) = Peer::relay_offer("c2", addr(), 0x4d001f);
+        let ans = answer_from(&data, 0x42e01f);
+        assert!(!ans.contains("profile-level-id=42e01f"));
+        let _ = p.signal(&json!({"sdp": {"type": "answer", "sdp": ans}, "nid": p.nid}));
     }
 
     #[test]

@@ -31,6 +31,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::decode::{Decoder, Frame};
+use crate::encode::Profile;
 use crate::net::{Answer, Peer, PT_H264, PT_OPUS};
 
 const PLI_GAP: f64 = 0.5; // at most one keyframe request per 500 ms
@@ -338,6 +339,16 @@ struct Up {
     seen: Seen,              // video sequence numbers already forwarded (main or RTX)
 }
 
+/// profile-level-id of the first H.264 payload type in the m=video line of `sdp`.
+pub fn answer_plid(sdp: &str) -> Option<u32> {
+    let pts = sdp.lines().find_map(|l| l.strip_prefix("m=video "))?.split(' ').skip(2).collect::<Vec<_>>();
+    let h264 = |pt: &&str| sdp.lines().any(|l| l.strip_prefix("a=rtpmap:").and_then(|r| r.strip_prefix(*pt)).is_some_and(|r| r.starts_with(" H264/")));
+    let pt = pts.into_iter().find(h264)?;
+    let fmtp = sdp.lines().find_map(|l| l.strip_prefix("a=fmtp:")?.strip_prefix(pt)?.strip_prefix(' '))?;
+    let v = fmtp.split(';').find_map(|kv| kv.trim().strip_prefix("profile-level-id="))?;
+    u32::from_str_radix(v, 16).ok()
+}
+
 /// Strips the RTX header (RFC 4588): (original sequence number, payload). None for padding.
 pub fn un_rtx(data: &[u8]) -> Option<(u16, &[u8])> {
     (data.len() > 2).then(|| (u16::from_be_bytes([data[0], data[1]]), &data[2..]))
@@ -459,6 +470,7 @@ pub fn run(server: &str, code: &str, name: &str) {
     let mut kid_key = false; // a child asked for a keyframe
     let mut kid_rtt: HashMap<String, f64> = HashMap::new();
     let mut fwd: [Jitter<Fwd>; 2] = [Jitter::new(), Jitter::new()]; // relay buffer (video, audio)
+    let mut plid = Profile::ConstrainedBaseline.level_id(); // the parent's H.264 profile, offered to children
 
     loop {
         if !screen.pump() {
@@ -491,7 +503,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                 "jitter" => jitter_ms = m["jitterMs"].as_f64().unwrap_or(jitter_ms),
                 "child" => {
                     let id = m["id"].as_str().unwrap_or_default().to_string();
-                    let (p, data) = Peer::relay_offer(&id, addr);
+                    let (p, data) = Peer::relay_offer(&id, addr, plid);
                     signaling.send(json!({"type": "signal", "to": id, "data": data}));
                     eprintln!("repasse: oferta para {}", &id[..id.len().min(6)]);
                     kids.insert(id, p);
@@ -508,7 +520,10 @@ pub fn run(server: &str, code: &str, name: &str) {
                     let (from, data) = (m["from"].as_str().unwrap_or_default(), &m["data"]);
                     if let Some(p) = kids.get_mut(from) {
                         if let Answer::Refused(why) = p.signal(data) {
-                            eprintln!("repasse: {} recusou ({why})", &from[..from.len().min(6)]);
+                            // The relay forwards the parent's H.264 as is: no other profile to fall
+                            // back to without transcoding (slice 4). The web relay re-encodes, so it
+                            // has no such case; this child stays without video from us.
+                            eprintln!("aviso: repasse: {} recusou H.264 {:06x} do pai ({why}); sem transcodificação, filho fica sem vídeo", &from[..from.len().min(6)], p.plid);
                             kids.remove(from);
                         }
                         continue;
@@ -524,6 +539,18 @@ pub fn run(server: &str, code: &str, name: &str) {
                         });
                         match answer {
                             Ok((rtc, a)) => {
+                                // Children announce what we forward: the parent sends the first H.264
+                                // of our answer. A new profile (re-parent) re-offers to every child.
+                                let got = answer_plid(&a).unwrap_or(plid);
+                                if got != plid {
+                                    plid = got;
+                                    eprintln!("repasse: pai envia H.264 {plid:06x}");
+                                    for (id, c) in kids.iter_mut() {
+                                        let (np, data) = Peer::relay_offer(id, addr, plid);
+                                        signaling.send(json!({"type": "signal", "to": id, "data": data}));
+                                        *c = np;
+                                    }
+                                }
                                 signaling.send(json!({"type": "signal", "to": from, "data": {"sdp": {"type": "answer", "sdp": a}, "nid": nid}}));
                                 up = Some(Up { rtc, from: from.into(), nid: nid.into(), video: None, audio: None, seq: [None; 2], seen: Seen::default() });
                                 (vsr, asr, v_off, need_key) = (None, None, None, true);
@@ -699,7 +726,7 @@ pub fn run(server: &str, code: &str, name: &str) {
         for id in retry {
             let tries = kids[&id].tries + 1;
             eprintln!("repasse: refazendo a conexão com {} (tentativa {tries})", &id[..id.len().min(6)]);
-            let (mut np, data) = Peer::relay_offer(&id, addr);
+            let (mut np, data) = Peer::relay_offer(&id, addr, plid);
             np.tries = tries;
             signaling.send(json!({"type": "signal", "to": id, "data": data}));
             kids.insert(id, np);
@@ -851,6 +878,28 @@ pub fn run(server: &str, code: &str, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The relay learns the parent's profile from its own answer, for each profile a parent offers.
+    #[test]
+    fn parent_profile_from_answer() {
+        for plid in [0x42e01fu32, 0x42001f, 0x4d001f] {
+            let (_, offer) = Peer::offer("relay", "127.0.0.1:5000".parse().unwrap(), match plid {
+                0x42e01f => Profile::ConstrainedBaseline,
+                0x42001f => Profile::Baseline,
+                _ => Profile::Main,
+            });
+            let mut rtc = Rtc::builder().clear_codecs().enable_opus(true, false).enable_h264(true).build(Instant::now());
+            rtc.add_local_candidate(Candidate::host("127.0.0.1:5001".parse().unwrap(), "udp").unwrap());
+            let o = SdpOffer::from_sdp_string(offer["sdp"]["sdp"].as_str().unwrap()).unwrap();
+            let a = rtc.sdp_api().accept_offer(o).unwrap().to_sdp_string();
+            assert_eq!(answer_plid(&a), Some(plid), "{a}");
+        }
+        // First H.264 PT in m-line order wins; PT 10 is not mistaken for 102 (shared prefix).
+        let sdp = "m=video 9 UDP/TLS/RTP/SAVPF 96 102 10\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:10 H264/90000\r\n\
+                   a=rtpmap:102 H264/90000\r\na=fmtp:10 profile-level-id=640c1f\r\na=fmtp:102 packetization-mode=1;profile-level-id=4d001f\r\n";
+        assert_eq!(answer_plid(sdp), Some(0x4d001f));
+        assert_eq!(answer_plid("m=audio 9 x 111\r\n"), None);
+    }
 
     #[test]
     fn rtx_unwrapped_and_forwarded_once() {
