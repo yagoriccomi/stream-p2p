@@ -144,6 +144,8 @@ pub struct Voice {
     /// Output device id ("" = Windows' default communications output) and its render thread's stop.
     out: String,
     out_stop: Arc<AtomicBool>,
+    /// `out` shared with the mic thread, which re-points the AEC reference when it changes.
+    aec_ref: Arc<Mutex<String>>,
     sent: Energy,
     sent_packets: u64,
     pub aec: Option<bool>,
@@ -156,22 +158,23 @@ impl Voice {
         let stop = Arc::new(AtomicBool::new(false));
         let mix = Arc::new(Mutex::new(Mix { qs: HashMap::new(), deaf: false, master: 1.0 }));
         let mut aec_on = None;
+        let aec_ref = Arc::new(Mutex::new(String::new()));
         let src = match kind {
             "tone" => MicSrc::Tone(0),
             "off" => MicSrc::Off,
             _ => {
                 let (tx, rx) = mpsc::channel();
                 let (ready_tx, ready_rx) = mpsc::channel();
-                let s = stop.clone();
+                let (s, r) = (stop.clone(), aec_ref.clone());
                 std::thread::spawn(move || {
-                    if let Err(e) = mic_thread(tx, aec, s, &ready_tx) {
+                    if let Err(e) = mic_thread(tx, aec, r, s, &ready_tx) {
                         let _ = ready_tx.send(Err(e));
                     }
                 });
                 match ready_rx.recv_timeout(Duration::from_secs(3)) {
                     Ok(Ok(on)) => {
                         aec_on = Some(on);
-                        eprintln!("voz: microfone ligado (AEC/NS do Windows: {})", if on { "sim, referência na saída padrão" } else if aec { "categoria Communications; controle de AEC indisponível" } else { "desligado (Raw)" });
+                        eprintln!("voz: microfone ligado (AEC/NS do Windows: {})", if on { "sim, referência na saída escolhida" } else if aec { "categoria Communications; controle de AEC indisponível" } else { "desligado (Raw)" });
                         MicSrc::Mic(rx)
                     }
                     Ok(Err(e)) => {
@@ -190,14 +193,13 @@ impl Voice {
         let mut v = Voice {
             me: String::new(), peers: HashMap::new(), src, mic_q: VecDeque::new(), enc, pkt: vec![0; 1500], samples: 0,
             next: Instant::now(), mic: kind != "off", ptt: false, ptt_down: false, mix, volumes: HashMap::new(), stop,
-            out: String::new(), out_stop: Arc::new(AtomicBool::new(false)), sent: Energy::default(), sent_packets: 0, aec: aec_on,
+            out: String::new(), out_stop: Arc::new(AtomicBool::new(false)), aec_ref, sent: Energy::default(), sent_packets: 0, aec: aec_on,
         };
         v.play();
         v
     }
 
     /// (Re)starts the render thread on `self.out`; the old one stops within 100 ms.
-    /// ponytail: the mic's AEC reference stays the default output; a chosen output only plays.
     fn play(&mut self) {
         self.out_stop.store(true, Ordering::SeqCst);
         self.out_stop = Arc::new(AtomicBool::new(false));
@@ -291,6 +293,7 @@ impl Voice {
         self.ptt_down = b("pttDown").unwrap_or(self.ptt_down);
         if let Some(out) = v["out"].as_str().filter(|o| *o != self.out) {
             self.out = out.to_string();
+            *self.aec_ref.lock().unwrap() = self.out.clone();
             self.play();
         }
         let mut m = self.mix.lock().unwrap();
@@ -460,12 +463,17 @@ pub fn outputs() -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
+/// AEC reference for output `out`: `None` lets Windows use the default render endpoint.
+fn aec_endpoint(out: &str) -> Option<String> {
+    (!out.is_empty()).then(|| out.to_string())
+}
+
 fn short(id: &str) -> &str {
     &id[..id.len().min(6)]
 }
 
 /// Default communications mic, 48 kHz mono f32 (Windows converts). Sends `Ok(aec_active)` once running.
-fn mic_thread(out: Sender<Vec<f32>>, aec: bool, stop: Arc<AtomicBool>, ready: &Sender<Result<bool, String>>) -> Result<(), String> {
+fn mic_thread(out: Sender<Vec<f32>>, aec: bool, aec_ref: Arc<Mutex<String>>, stop: Arc<AtomicBool>, ready: &Sender<Result<bool, String>>) -> Result<(), String> {
     use wasapi::*;
     let err = |e: WasapiError| e.to_string();
     initialize_mta().ok().map_err(|e| e.to_string())?;
@@ -478,14 +486,27 @@ fn mic_thread(out: Sender<Vec<f32>>, aec: bool, stop: Arc<AtomicBool>, ready: &S
     }
     let format = WaveFormat::new(32, 32, &SampleType::Float, RATE, 1, None);
     client.initialize_client(&format, &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 200_000 }).map_err(err)?;
-    // Windows 11: the echo reference is the default render endpoint (where the voices play).
-    let aec_on = aec && client.is_aec_supported().unwrap_or(false) && client.get_aec_control().and_then(|c| c.set_echo_cancellation_render_endpoint(None)).is_ok();
+    // Windows 11: the echo reference must be the render endpoint where the voices play (`aec_ref`);
+    // it is re-pointed live when the user picks another output.
+    let mut applied = aec_ref.lock().unwrap().clone();
+    let ctl = if aec && client.is_aec_supported().unwrap_or(false) { client.get_aec_control().ok() } else { None };
+    let ctl = ctl.filter(|c| c.set_echo_cancellation_render_endpoint(aec_endpoint(&applied)).is_ok());
+    let aec_on = ctl.is_some();
     let event = client.set_get_eventhandle().map_err(err)?;
     let reader = client.get_audiocaptureclient().map_err(err)?;
     client.start_stream().map_err(err)?;
     let _ = ready.send(Ok(aec_on));
     let mut chunk = VecDeque::new();
     while !stop.load(Ordering::SeqCst) {
+        if let Some(c) = &ctl {
+            let want = aec_ref.lock().unwrap().clone();
+            if want != applied {
+                if let Err(e) = c.set_echo_cancellation_render_endpoint(aec_endpoint(&want)) {
+                    eprintln!("voz: AEC não seguiu a nova saída ({e})");
+                }
+                applied = want;
+            }
+        }
         if event.wait_for_event(100).is_err() {
             continue;
         }
@@ -575,6 +596,17 @@ mod tests {
         assert_eq!(v.mix.lock().unwrap().master, 2.0);
         v.command(&json!({"master": 1.5, "volume": {"id": "x", "v": 9.0}}));
         assert_eq!((v.mix.lock().unwrap().master, v.volumes["x"]), (1.5, 2.0));
+    }
+
+    #[test]
+    fn aec_reference_follows_output() {
+        assert_eq!(aec_endpoint(""), None, "default output: Windows picks the reference");
+        assert_eq!(aec_endpoint("{0.0.0.00000000}.{abc}"), Some("{0.0.0.00000000}.{abc}".into()));
+        let mut v = Voice::new("off", false);
+        v.command(&json!({"out": "{x}"}));
+        assert_eq!(*v.aec_ref.lock().unwrap(), "{x}");
+        v.command(&json!({"out": ""}));
+        assert_eq!(*v.aec_ref.lock().unwrap(), "");
     }
 
     #[test]
