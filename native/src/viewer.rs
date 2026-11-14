@@ -66,6 +66,11 @@ const CUT_DRAIN: Duration = Duration::from_millis(200);
 const LOW_BPS: (f64, f64) = (500_000.0, 4_000_000.0);
 const RTP_MTU: usize = 1100; // str0m's 1150-byte datagram minus the SRTP tag, with room
 
+/// COM objects of the multithread-protected device (crate::d3d), handed to the thread that makes
+/// the transcoder and back: only one thread holds them at a time.
+struct Ours<T>(T);
+unsafe impl<T> Send for Ours<T> {}
+
 /// Releases each item `target` s after the fastest arrival seen for its media time (seconds).
 /// ponytail: fixed target from the server, no clock drift correction; adapt when long sessions drift.
 pub struct Jitter<T> {
@@ -500,6 +505,7 @@ pub fn run(server: &str, code: &str, name: &str) {
     let mut plid = Profile::ConstrainedBaseline.level_id(); // the parent's H.264 profile, offered to children
     let mut lanes: HashMap<String, Lane> = HashMap::new();
     let mut tc: Option<Transcoder> = None;
+    let mut tc_making: Option<std::thread::JoinHandle<Ours<windows::core::Result<(Transcoder, Instant)>>>> = None;
     let mut tc_recent: VecDeque<f64> = VecDeque::new();
     let mut no_room: Option<Instant> = None; // when re-encoding last missed its deadline
     let mut packetizer = H264Packetizer::default();
@@ -852,10 +858,9 @@ pub fn run(server: &str, code: &str, name: &str) {
 
         // ── low rung: one 720p re-encode shared by the children that need it ──
         // Made when a child's estimate first falls short (during the ladder's 1 s hold), kept
-        // while we have children, fed only while one needs it: making it stalls this loop ~100 ms,
-        // which at switch time backed up every child (their estimates dropped too), and an idle
-        // one costs ~7 MB. ponytail: one idle hardware encoder session per relay after the first
-        // drop; make it on another thread if sessions run short.
+        // while we have children, fed only while one needs it; an idle one costs ~7 MB. Made on
+        // another thread: it takes ~90 ms, which on this loop froze the other children too.
+        // ponytail: one idle hardware encoder session per relay after the first drop.
         let low: Vec<f64> = lanes.values().filter(|l| l.mode != Mode::Full).map(|l| l.est.unwrap_or(LOW_BPS.1)).collect();
         let short = lanes.values().any(|l| l.mode != Mode::Full || l.est.is_some_and(|e| e < DOWN * full_bps));
         if kids.is_empty() || !room {
@@ -864,18 +869,26 @@ pub fn run(server: &str, code: &str, name: &str) {
             }
         } else {
             let bps = (low.iter().copied().fold(f64::MAX, f64::min) * LOW_SHARE).clamp(LOW_BPS.0, LOW_BPS.1);
-            if tc.is_none() && short && size.0 > 0 {
-                let t0 = Instant::now();
-                match Transcoder::new(&d11, &c11, size.0, size.1, bps as u32) {
-                    Ok(t) => {
+            if tc.is_none() && tc_making.is_none() && short && size.0 > 0 {
+                let (d, c, (w, h), t0) = (Ours(d11.clone()), Ours(c11.clone()), size, Instant::now());
+                tc_making = Some(std::thread::spawn(move || {
+                    let (d, c) = (d, c);
+                    Ours(Transcoder::new(&d.0, &c.0, w, h, bps as u32).map(|t| (t, t0)))
+                }));
+            }
+            if tc_making.as_ref().is_some_and(|j| j.is_finished()) {
+                match tc_making.take().unwrap().join().map(|r| r.0) {
+                    Ok(Ok((t, t0))) if t.input == size => {
                         eprintln!("recodificação: {}x{} para {}x{}, {:.0} kbps (pronta em {} ms)", size.0, size.1, t.out.0, t.out.1, bps / 1000.0, t0.elapsed().as_millis());
                         tc_recent.clear();
                         tc = Some(t);
                     }
-                    Err(e) => {
+                    Ok(Ok(_)) => {} // the parent changed resolution meanwhile: made again
+                    Ok(Err(e)) => {
                         eprintln!("recodificação: sem codificador na GPU ({e}); segue intacto");
                         no_room = Some(Instant::now());
                     }
+                    Err(_) => no_room = Some(Instant::now()),
                 }
             }
             if let Some(t) = tc.as_mut().filter(|_| !low.is_empty()) {
