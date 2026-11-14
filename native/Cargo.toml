@@ -12,6 +12,7 @@ path = "src/main.rs"
 str0m = { version = "0.25", default-features = false, features = ["wincrypto"] }
 serde_json = "1"
 tungstenite = { version = "0.30", features = ["native-tls"] }
+native-tls = "0.2" # already under tungstenite; the speedtest POST over https
 opus1 = "0.3"
 wasapi = "0.26"
 # 1b UI: Slint on our wgpu DX12 device (preview without CPU copy, as in e2e/bench/proto07).

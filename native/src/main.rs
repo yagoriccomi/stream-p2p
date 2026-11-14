@@ -18,6 +18,7 @@ mod capture;
 mod encode;
 mod msvc_shim;
 mod net;
+mod speedtest;
 mod sysaudio;
 mod ui;
 mod ws;

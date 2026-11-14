@@ -159,6 +159,10 @@ slint::slint! {
         in property <[AudioApp]> apps;
         callback app-toggled(string, bool);
         in-out property <int> priority-index: 1;
+        in property <string> upload-text: "Ainda não medido. Clique em Medir antes de transmitir.";
+        in property <bool> measuring;
+        in property <bool> measured;
+        callback measure();
         callback priority-changed(int);
         out property <length> preview-x: preview.absolute-position.x;
         out property <length> preview-y: preview.absolute-position.y;
@@ -198,6 +202,21 @@ slint::slint! {
                     enabled: !root.starting;
                     accessible-label: root.live ? "Trocar fonte" : "O que compartilhar";
                     selected => { root.source-changed(self.current-index); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Seu upload"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
+                PrimaryButton {
+                    text: root.measuring ? "Medindo…" : root.measured ? "Medir de novo" : "Medir";
+                    clicked => { if (!root.measuring) { root.measure(); } }
+                }
+                Text {
+                    width: 578px;
+                    text: root.upload-text;
+                    color: root.measured && !root.measuring ? rgb(46, 229, 157) : #a1a1aa;
+                    wrap: word-wrap; vertical-alignment: center; accessible-role: text;
                 }
             }
             HorizontalLayout {
@@ -754,16 +773,62 @@ fn priority_path() -> std::path::PathBuf {
     audio_off_path().with_file_name("native-priority.txt")
 }
 
+fn upload_path() -> std::path::PathBuf {
+    audio_off_path().with_file_name("native-upload.txt")
+}
+
+/// Last measured upload (Mbps), if any: the web's store 'upload' + 'uploadMeasured'.
+fn load_upload() -> Option<u32> {
+    std::fs::read_to_string(upload_path()).ok()?.trim().parse().ok().filter(|&m| m > 0)
+}
+
+/// Runs the speedtest off the UI thread, showing progress like the web, and saves the result.
+fn measure_upload(server: String, app: slint::Weak<App>) {
+    let _ = app.upgrade_in_event_loop(|a| {
+        a.set_measuring(true);
+        a.set_upload_text("Medindo seu upload…".into());
+    });
+    std::thread::spawn(move || {
+        let mb = |n: u64| (n as f64 / (1 << 20) as f64).round() as u64;
+        let progress = {
+            let app = app.clone();
+            move |sent, size| {
+                let t = format!("Enviando {} de {} MB…", mb(sent), mb(size));
+                let _ = app.upgrade_in_event_loop(move |a| a.set_upload_text(t.into()));
+            }
+        };
+        let r = crate::speedtest::measure(&server, progress);
+        if let Ok((m, _)) = r {
+            let path = upload_path();
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(&path, m.to_string());
+        }
+        let _ = app.upgrade_in_event_loop(move |a| {
+            a.set_measuring(false);
+            match r {
+                Ok((m, over)) => {
+                    a.set_measured(true);
+                    a.set_upload_text(if over { format!("Medido agora: mais de {} Mbps", crate::speedtest::MAX_MBPS) } else { format!("Medido agora: {m} Mbps") }.into());
+                }
+                Err(e) => a.set_upload_text(e.into()),
+            }
+        });
+    });
+}
+
 fn priority_index(saved: &str) -> i32 {
     PRIORITIES.iter().position(|p| *p == saved.trim()).unwrap_or(1) as i32
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
 fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
+    // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
+    let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
     let mut a = vec!["--server".to_string(), server.into(), "--name".into(), name.into(), "--audio".into(), audio.into(), "--exit-on-stdin-eof".into()];
     a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
     a.extend(["--priority".to_string(), priority.into()]);
+    a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(src.args());
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
     let out = child.stdout.take().unwrap();
@@ -908,6 +973,18 @@ pub fn run(args: &Args) {
                 a.set_apps(std::rc::Rc::new(slint::VecModel::from(rows)).into());
             }
         });
+    }
+    // First time on this machine: measure instead of guessing (web/app.js uploadMeasured).
+    match load_upload() {
+        Some(m) => {
+            app.set_measured(true);
+            app.set_upload_text(format!("Medido antes: {m} Mbps").into());
+        }
+        None => measure_upload(args.server.clone(), app.as_weak()),
+    }
+    {
+        let (server, weak) = (args.server.clone(), app.as_weak());
+        app.on_measure(move || measure_upload(server.clone(), weak.clone()));
     }
     app.set_priority_index(priority_index(&std::fs::read_to_string(priority_path()).unwrap_or_default()));
     {

@@ -4435,6 +4435,7 @@ dependencies = [
 name = "sp2p-native"
 version = "0.1.0"
 dependencies = [
+ "native-tls",
  "opus1",
  "raw-window-handle",
  "serde_json",
