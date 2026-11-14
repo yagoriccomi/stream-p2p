@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,12 @@ const ALLOC_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_millis(250);
 /// Datagrams dropped by STALE, all TCP/TLS allocations (stats "turn.stale").
 pub static STALE_DROPS: AtomicU64 = AtomicU64::new(0);
+/// Test hook: SP2P_TURN_FAIL=all blocks every transport until {"cmd":"heal"}.
+pub static FAIL: AtomicBool = AtomicBool::new(false);
+/// Catalog §2.9 notice, printed as "Aviso: ..." when UDP, TCP and TLS all failed and a viewer
+/// still does not connect.
+pub const WARNING: &str = "Não foi possível conectar pelo servidor de apoio. Pode ser firewall ou rede da empresa.";
+const MAX_ERRORS: usize = 10; // kept for the diagnostic
 /// One write to the TCP/TLS stream: a whole TURN frame, and when it was queued if it is media
 /// (droppable); None for TURN control messages, never dropped.
 type Frame = (Vec<u8>, Option<Instant>);
@@ -68,6 +74,7 @@ struct Target {
 }
 
 /// One credential (an iceServers entry) and its URLs in fallback order.
+#[derive(Clone)]
 pub struct Server {
     targets: Vec<Target>,
     user: String,
@@ -193,6 +200,9 @@ struct Alloc {
 }
 
 fn open(t: &Target, user: &str, pass: &str, ip: std::net::IpAddr) -> Option<(TurnClient, Io, SocketAddr)> {
+    if FAIL.load(Relaxed) {
+        return None;
+    }
     let config = TurnConfig::new(TurnCredentials::new(user, pass)); // relayed transport: UDP
     if t.kind == Kind::Udp {
         // Unspecified bind: the OS routes to any TURN (loopback in e2e, internet in real use).
@@ -369,11 +379,14 @@ pub struct Relays {
     pub recvd: u64,
     pub no_perm: u64,
     queue: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
+    /// Last /ice.json servers ("tentar de novo" allocates them again) and why transports failed.
+    servers: Vec<Server>,
+    errors: VecDeque<String>,
 }
 
 impl Relays {
     pub fn new() -> Relays {
-        Relays { list: vec![], base: Instant::now(), gen: 0, sent: 0, recvd: 0, no_perm: 0, queue: VecDeque::new() }
+        Relays { list: vec![], base: Instant::now(), gen: 0, sent: 0, recvd: 0, no_perm: 0, queue: VecDeque::new(), servers: vec![], errors: VecDeque::new() }
     }
 
     fn now(&self) -> turn_client_proto::stun::Instant {
@@ -385,6 +398,7 @@ impl Relays {
     /// are moved by main.rs (Peer::renew) and it is deleted once idle (tick).
     pub fn add(&mut self, servers: Vec<Server>) {
         self.gen += 1;
+        self.servers = servers.clone();
         for s in servers {
             self.start(s.targets, s.user, s.pass, self.gen);
         }
@@ -400,7 +414,46 @@ impl Relays {
                 self.list.push(a);
                 return;
             }
+            let why = if FAIL.load(Relaxed) { "bloqueado (SP2P_TURN_FAIL)" } else { "não abriu" };
+            self.error(format!("{} {}: {why}", t.kind.name(), t.addr));
         }
+    }
+
+    fn error(&mut self, e: String) {
+        if self.errors.len() == MAX_ERRORS {
+            self.errors.pop_front();
+        }
+        self.errors.push_back(e);
+    }
+
+    /// Every TURN transport (UDP, TCP, TLS) of the newest credential failed: no relay, none pending.
+    pub fn down(&self) -> bool {
+        !self.servers.is_empty() && !self.list.iter().any(|a| a.gen == self.gen)
+    }
+
+    /// "Tentar de novo": allocate the last servers again, UDP first.
+    pub fn retry(&mut self) {
+        self.add(self.servers.clone());
+    }
+
+    /// "Copiar diagnóstico": servers, allocations and recent errors. Never the credentials.
+    pub fn diagnostic(&self) -> String {
+        use std::fmt::Write;
+        let mut d = String::new();
+        let _ = writeln!(d, "servidor de apoio (TURN): {} credencial(is), geração {}", self.servers.len(), self.gen);
+        for (i, s) in self.servers.iter().enumerate() {
+            let t: Vec<String> = s.targets.iter().map(|t| format!("{} {} ({})", t.kind.name(), t.addr, t.host)).collect();
+            let _ = writeln!(d, "credencial {}: {}", i + 1, t.join(", "));
+        }
+        for a in &self.list {
+            let state = a.relay().map_or("pendente".to_string(), |r| format!("relay {r}"));
+            let _ = writeln!(d, "alocação geração {} {} {}: {state}", a.gen, a.kind.name(), a.client.remote_addr());
+        }
+        let _ = writeln!(d, "enviados {}, recebidos {}, sem permissão {}", self.sent, self.recvd, self.no_perm);
+        for e in &self.errors {
+            let _ = writeln!(d, "erro: {e}");
+        }
+        d
     }
 
     /// Relay candidates of the newest allocations ready now.
@@ -489,6 +542,7 @@ impl Relays {
         let base = self.base;
         let gen = self.gen;
         let mut next = vec![];
+        let mut errors = vec![];
         self.list.retain_mut(|a| {
             if a.gen < gen && !a.deleted && a.used.elapsed() >= IDLE {
                 // REFRESH lifetime 0: the server frees the relay port now.
@@ -499,6 +553,10 @@ impl Relays {
                 }
             }
             let open = !matches!(a.client.poll(now), TurnPollRet::Closed);
+            if a.deleted && !open {
+                eprintln!("TURN: alocação antiga {} ({}) liberada", a.client.remote_addr(), a.kind.name());
+                return false;
+            }
             while let Some(t) = a.client.poll_transmit(now) {
                 match &a.io {
                     Io::Udp { sock, .. } => drop(sock.send_to(&t.data, t.to)),
@@ -517,7 +575,9 @@ impl Relays {
                 }
             }
             // Never got a relay: fall back to the next transport (UDP, TCP, TLS).
-            if a.relay().is_none() && (a.failed || !open || a.born.elapsed() >= ALLOC_TIMEOUT) {
+            if !a.deleted && a.relay().is_none() && (a.failed || !open || a.born.elapsed() >= ALLOC_TIMEOUT) {
+                let why = if a.failed || !open { "recusou ou a conexão caiu" } else { "sem resposta em 5 s" };
+                errors.push(format!("{} {remote}: {why}", a.kind.name()));
                 match a.rest.first() {
                     Some(t) => {
                         eprintln!("TURN: {remote} ({}) sem alocação; tentando {} {}", a.kind.name(), t.kind.name(), t.addr);
@@ -529,6 +589,9 @@ impl Relays {
             }
             open && !a.failed
         });
+        for e in errors {
+            self.error(e);
+        }
         for (targets, user, pass, gen) in next {
             self.start(targets, user, pass, gen);
         }
@@ -562,6 +625,24 @@ mod tests {
         let tls = json!({"iceServers": [{"urls": "turns:t.example", "username": "u", "credential": "p"}]});
         assert_eq!(turn_urls(&tls)[0].1, "t.example:5349");
         assert!(turn_urls(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn diagnostic_has_no_credentials() {
+        let mut r = Relays::new();
+        let t = |kind, port| Target { kind, addr: SocketAddr::from(([127, 0, 0, 1], port)), host: "turn.example".into() };
+        r.servers = vec![Server { targets: vec![t(Kind::Udp, 3478), t(Kind::Tcp, 3478), t(Kind::Tls, 5349)], user: "1700000000:sp2p".into(), pass: "s3cr3t-pass".into() }];
+        r.error("udp 127.0.0.1:3478: sem resposta em 5 s".into());
+        assert!(r.down(), "no allocation of the newest generation");
+        let d = r.diagnostic();
+        assert!(d.contains("udp 127.0.0.1:3478 (turn.example), tcp 127.0.0.1:3478 (turn.example), tls 127.0.0.1:5349 (turn.example)"), "{d}");
+        assert!(d.contains("erro: udp 127.0.0.1:3478: sem resposta em 5 s"), "{d}");
+        assert!(!d.contains("s3cr3t-pass") && !d.contains("1700000000:sp2p"), "credentials leaked: {d}");
+        for i in 0..20 {
+            r.error(format!("e{i}"));
+        }
+        assert_eq!(r.diagnostic().matches("erro:").count(), MAX_ERRORS);
+        assert!(!Relays::new().down(), "no TURN configured is not TURN down");
     }
 
     #[test]

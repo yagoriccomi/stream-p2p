@@ -5,6 +5,9 @@
 //!            [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps N] [--upload MBPS]
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
+//!   {"cmd":"retry"} (TURN again) | {"cmd":"diag"} (TURN diagnostic, no credentials) | {"cmd":"audioSettings"}
+//!   {"cmd":"heal"} clears SP2P_TURN_FAIL=all / SP2P_AUDIO_FAIL=1 (test faults)
+//! Catalog §2.9 warnings are stdout lines "Aviso: ...".
 //! stderr: the log (catalog §2.9 plan-B messages included).
 mod audio;
 mod capture;
@@ -97,6 +100,20 @@ fn device_id() -> String {
     id
 }
 
+/// Warning for the user (catalog §2.9): a stdout line the UI/e2e reads, and the log.
+pub fn notice(msg: &str) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "Aviso: {msg}");
+    let _ = o.flush();
+}
+
+/// Windows privacy page for the microphone/audio permission (never `cmd /c start`).
+fn open_audio_settings() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:privacy-microphone"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+}
+
 fn out(v: Value) {
     let mut o = std::io::stdout().lock();
     let _ = writeln!(o, "{v}");
@@ -169,6 +186,8 @@ fn main() {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
     str0m::crypto::from_feature_flags().install_process_default();
+    turn::FAIL.store(std::env::var("SP2P_TURN_FAIL").as_deref() == Ok("all"), std::sync::atomic::Ordering::Relaxed);
+    audio::FAIL.store(std::env::var("SP2P_AUDIO_FAIL").is_ok(), std::sync::atomic::Ordering::Relaxed);
 
     let (device, ctx) = d3d();
     let mut source = if args.synth {
@@ -239,6 +258,7 @@ fn main() {
     let mut src_frames = 0u64;
     let mut buf = vec![0u8; 2000];
     let mut host_send_err = 0u64;
+    let mut turn_warned = false;
 
     loop {
         let mut busy = false;
@@ -336,7 +356,7 @@ fn main() {
                     "skipped": match &source { Source::Screen(s) => s.skipped, _ => 0 },
                     "encodeMsAvg": if c.encoded > 0 { c.enc_ms / c.encoded as f64 } else { 0.0 },
                     "peers": peers.len(), "connected": peers.values().filter(|p| p.connected).count(),
-                    "audioSamples": audio.samples, "code": code, "live": live,
+                    "audioSamples": audio.samples, "audioSource": audio.source(), "turnDown": turn_warned, "code": code, "live": live,
                     "turn": {"sent": relays.sent, "recvd": relays.recvd, "noPerm": relays.no_perm, "stale": turn::STALE_DROPS.load(std::sync::atomic::Ordering::Relaxed)},
                     // UI flag for the "servidor de apoio" notice: TURN transport per relayed viewer.
                     "relayed": peers.values().filter_map(|p| p.via.flatten()).map(|k| k.name()).collect::<Vec<_>>(), "hostSendErr": host_send_err,
@@ -348,6 +368,13 @@ fn main() {
                     c.max_out_gap_ms = 0.0;
                     watch_gap_until = Some(Instant::now() + Duration::from_secs(1));
                     live.push(json!({"cmd": "bitrate", "kbps": kbps, "ok": r.is_ok(), "error": r.err(), "applyMs": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                }
+                "retry" => relays.retry(),
+                "diag" => out(json!({"diag": relays.diagnostic()})),
+                "audioSettings" => open_audio_settings(),
+                "heal" => {
+                    turn::FAIL.store(false, std::sync::atomic::Ordering::Relaxed);
+                    audio::FAIL.store(false, std::sync::atomic::Ordering::Relaxed);
                 }
                 "fault" => inject += v["n"].as_u64().unwrap_or(1) as u32,
                 _ => {}
@@ -502,6 +529,16 @@ fn main() {
             relays.add(servers);
         }
         relays.tick();
+        // Catalog §2.9: UDP, TCP and TLS all failed and a viewer still does not connect (a direct
+        // connection never gets here). Once per outage; "retry" allocates again.
+        let stuck = peers.values().any(|p| !p.connected && p.offered_at.elapsed() >= Duration::from_secs(3));
+        if !relays.down() {
+            turn_warned = false;
+        } else if stuck && !turn_warned {
+            turn_warned = true;
+            notice(turn::WARNING);
+            eprintln!("{}", relays.diagnostic());
+        }
         let drain = |p: &mut Peer, want_key: &mut bool, relays: &mut turn::Relays, host_send_err: &mut u64| -> Instant {
             loop {
                 match p.rtc.poll_output() {
