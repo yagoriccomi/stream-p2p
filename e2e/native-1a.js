@@ -16,6 +16,8 @@
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
+// --priority (slice 15a): estimate pinned at 2 Mbps; quality must drop the viewer's fps, fps must keep it
+//   (no network shaping here: the {"cmd":"bwe"} override stands in for a tight link).
 // --switch (slice 15a): live source switch synth → monitor → synth through stdin; each must
 // succeed with the same viewer connected and the video back in <= 2 s.
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
@@ -30,7 +32,7 @@ import puppeteer from 'puppeteer-core';
 const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
-  switch: { type: 'boolean', default: false }, 'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
+  switch: { type: 'boolean', default: false }, priority: { type: 'boolean', default: false }, 'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
   'measure-ms': { type: 'string' }, codec: { type: 'string' }, fallback: { type: 'boolean', default: false },
   refuse: { type: 'boolean', default: false },
 } });
@@ -246,6 +248,21 @@ async function round(n) {
       const ev = (await natStats()).live.filter((e) => e.cmd === 'source').at(-1);
       switches.push({ to: cmd.monitor ?? 'synth', ev, viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
     }
+    // ── priority under a tight link: same 2 Mbps estimate, quality vs fps ──
+    const priorities = [];
+    for (const value of opt.priority ? ['quality', 'fps'] : []) {
+      nat.stdin.write(`${JSON.stringify({ cmd: 'priority', value })}
+${JSON.stringify({ cmd: 'bwe', kbps: 2000 })}
+`);
+      await sleep(2000);
+      const t = Date.now();
+      await sleep(3000);
+      const s = await natStats();
+      priorities.push({ value, targetFps: s.targetFps, bitrate: s.bitrate, viewerFps: maxGap(await page.evaluate(() => window.__frames), t, t + 3000).frames / 3 });
+    }
+    if (opt.priority) nat.stdin.write(`${JSON.stringify({ cmd: 'bwe', kbps: 0 })}
+${JSON.stringify({ cmd: 'priority', value: 'balanced' })}
+`);
     const after = await rtpStats(page);
     // Frames presented since steady, from the <video> element: survives the new RTCPeerConnection of a
     // renegotiation (framesDecoded restarts at 0 on it). ponytail: __frames keeps the last 10-20k only.
@@ -254,7 +271,7 @@ async function round(n) {
     const result = {
       label: `${opt.label}-${n}`, at: new Date().toISOString(), viewer: `${opt.viewer} ${browserVersion}`,
       source: opt.screen ? 'monitor (WGC)' : 'synth 1080p60 + relógio', offeredProfile: opt.profile, noHw: opt['no-hw'],
-      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, switches, warnings,
+      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, switches, priorities, warnings,
       afterFaults: { resolution: `${after.video.w}x${after.video.h}`, framesSinceSteady, codec: after.video.codec },
       presenterStats: ns, presenterLog: log,
     };
@@ -277,6 +294,9 @@ async function round(n) {
       if (steady.freezes > 0) fail.push(`${steady.freezes} congelamentos`);
       if (steady.maxFrameGap.maxGapMs > 500) fail.push(`maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
     }
+    const [pq, pf] = priorities;
+    if (pq && !(pq.viewerFps < 25 && pq.bitrate <= 2_000_000)) fail.push(`prioridade qualidade: ${pq.viewerFps} fps, ${pq.bitrate} bps`);
+    if (pf && !(pf.viewerFps > 50 && pf.bitrate <= 2_000_000)) fail.push(`prioridade fps: ${pf.viewerFps} fps, ${pf.bitrate} bps`);
     for (const s of switches) {
       if (!s.ev?.ok) fail.push(`troca para ${s.to}: ${s.ev?.error ?? 'sem evento'}`);
       if (s.viewer.maxGapMs > 2000) fail.push(`troca para ${s.to}: vídeo parado ${s.viewer.maxGapMs} ms`);

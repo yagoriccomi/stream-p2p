@@ -7,6 +7,8 @@
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //!   | {"cmd":"source","monitor":I} | {"cmd":"source","window":HWND} | {"cmd":"source","synth":true}
 //!     (the live source switch: same peers, new capture; the encoder reopens only on a new size)
+//!   | {"cmd":"priority","value":"quality|balanced|fps"} (what gives way when the network tightens, live)
+//!   | {"cmd":"bwe","kbps":N} (test: pretend the estimate is N; 0 = the real one again)
 //!   | {"cmd":"exclude","names":["Discord"]} (apps left out of the screen's sound, live; --exclude at start)
 //! stderr: the log (catalog §2.9 plan-B messages included).
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
@@ -29,6 +31,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use str0m::media::{Frequency, MediaTime};
 use str0m::net::{Protocol, Receive};
+use str0m::bwe::BweKind;
 use str0m::{Event, IceConnectionState, Input, Output};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -59,6 +62,11 @@ struct Args {
     upload_mbps: f64,
     window: Option<isize>,
     exclude: Option<Vec<String>>,
+    priority: Priority,
+    // ponytail: off by default. str0m's TWCC estimate put the local e2e at ~1.5 s of latency
+    // (85 ms without it, slice 15a); --priority only reacts to a real link with --bwe on. Find the
+    // cause (probe padding? feedback timing?) before making it the default.
+    bwe: bool,
     ui: bool,
     render: ui::Render,
     bench: Option<u64>,
@@ -66,10 +74,10 @@ struct Args {
     exit_on_eof: bool,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--exclude app1,app2] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
+const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--exclude app1,app2] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--priority quality|balanced|fps] [--bwe]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: false, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
     if let Ok(v) = std::env::var("SP2P_CODEC") {
         a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
     }
@@ -101,6 +109,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--encoder" => a.software = val()? == "software",
             "--kbps" => a.kbps = val()?.parse().ok().filter(|&k: &u32| (100..=100_000).contains(&k)).ok_or("--kbps: 100–100000")?,
+            "--priority" => {
+                let v = val()?;
+                a.priority = Priority::parse(&v).ok_or_else(|| format!("--priority inválido: {v}"))?
+            }
+            "--bwe" => a.bwe = true,
             "--upload" => a.upload_mbps = val()?.parse().ok().filter(|&m: &f64| m > 0.0).ok_or("--upload: Mbps > 0")?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("argumento desconhecido: {k}\n{USAGE}")),
@@ -213,6 +226,52 @@ fn open_source(v: &Value, device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> w
     Screen::new(device, ctx, &item).map(Source::Screen)
 }
 
+/// What gives way when the network tightens (web/stream.js PRIORITIES, default balanced).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Priority {
+    Quality,
+    Balanced,
+    Fps,
+}
+
+impl Priority {
+    fn parse(s: &str) -> Option<Priority> {
+        Some(match s {
+            "quality" => Priority::Quality,
+            "balanced" => Priority::Balanced,
+            "fps" => Priority::Fps,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Priority::Quality => "quality",
+            Priority::Balanced => "balanced",
+            Priority::Fps => "fps",
+        }
+    }
+
+    /// Encoder kbps and frame rate for an estimate `est` under the ceiling `cap`. Quality keeps the
+    /// bits per frame (sharp text) by dropping fps; fps keeps 60 and lets each frame get blurrier;
+    /// balanced holds 60 until the estimate halves, then drops fps down to 30.
+    /// ponytail: fps blurs instead of lowering the resolution (the web's maintain-framerate); a smaller
+    /// output means a new video processor and encoder, a live resize if blur shows on text.
+    fn degrade(self, est: Option<u64>, cap: u32) -> (u32, u32) {
+        let Some(est) = est else { return (cap, FPS) };
+        let kbps = ((est * 9 / 10) as u32).clamp(300, cap);
+        let ratio = kbps as f64 / cap as f64;
+        let fps = match self {
+            Priority::Fps => FPS as f64,
+            Priority::Balanced if ratio >= 0.5 => FPS as f64,
+            Priority::Balanced => (FPS as f64 * ratio * 2.0).max(30.0),
+            Priority::Quality if ratio >= 0.9 => FPS as f64,
+            Priority::Quality => (FPS as f64 * ratio).max(15.0),
+        };
+        (kbps, fps.round() as u32)
+    }
+}
+
 #[derive(Default)]
 struct Counters {
     captured: u64,
@@ -276,6 +335,12 @@ fn main() {
     // Plan B by necessity (not --encoder software): the window warns after the invite [ADR §2.9].
     let no_gpu = enc.software && !args.software;
     eprintln!("codificador: {} {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.codec.label(), enc.name, args.kbps, profile.level_id());
+    let mut priority = args.priority;
+    let mut cap_kbps = args.kbps; // --kbps or the last "bitrate" command: BWE never goes above it
+    let mut bwe_override: Option<u64> = None;
+    let mut target_fps = FPS;
+    let mut next_feed = Instant::now();
+    let mut degrade_at = Instant::now();
     let mut audio = audio::Audio::new(&args.audio, args.window, args.exclude.clone());
 
     let sock = net::bind().unwrap_or_else(|e| {
@@ -379,7 +444,7 @@ fn main() {
                 }
                 "child" => {
                     let id = m["id"].as_str().unwrap_or_default().to_string();
-                    let (p, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
+                    let (p, data) = Peer::offer(&id, addr, enc.codec, profile, &offered, args.bwe.then_some(cap_kbps));
                     signaling.send(json!({"type": "signal", "to": id, "data": data}));
                     eprintln!("espectador {}: oferta enviada", &id[..id.len().min(6)]);
                     peers.insert(id, p);
@@ -408,7 +473,7 @@ fn main() {
                             fed_at.clear();
                             let ids: Vec<String> = peers.keys().cloned().collect();
                             for id in ids {
-                                let (np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
+                                let (np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered, args.bwe.then_some(cap_kbps));
                                 signaling.send(json!({"type": "signal", "to": id, "data": data}));
                                 peers.insert(id, np);
                             }
@@ -432,7 +497,7 @@ fn main() {
                             need_input = 0;
                             fed_at.clear();
                         }
-                        let (np, data) = Peer::offer(&from, addr, enc.codec, profile, &offered);
+                        let (np, data) = Peer::offer(&from, addr, enc.codec, profile, &offered, args.bwe.then_some(cap_kbps));
                         signaling.send(json!({"type": "signal", "to": from, "data": data}));
                         peers.insert(from, np);
                         live.push(json!({"event": "fallback", "from": format!("{:06x}", was.level_id()), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
@@ -460,14 +525,28 @@ fn main() {
                     "encodeMsAvg": if c.encoded > 0 { c.enc_ms / c.encoded as f64 } else { 0.0 },
                     "peers": peers.len(), "connected": peers.values().filter(|p| p.connected).count(),
                     "audioSamples": audio.samples, "code": code, "live": live,
+                    "priority": priority.name(), "targetFps": target_fps, "bweKbps": peers.values().filter_map(|p| p.bwe_kbps).min(), "capKbps": cap_kbps,
                 }})),
                 "bitrate" => {
                     let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
                     let t0 = Instant::now();
                     let r = if (100..=100_000).contains(&kbps) { enc.set_bitrate(kbps * 1000).map_err(|e| e.to_string()) } else { Err("kbps fora de 100–100000".into()) };
+                    if r.is_ok() {
+                        cap_kbps = kbps;
+                    }
                     c.max_out_gap_ms = 0.0;
                     watch_gap_until = Some(Instant::now() + Duration::from_secs(1));
                     live.push(json!({"cmd": "bitrate", "kbps": kbps, "ok": r.is_ok(), "error": r.err(), "applyMs": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                }
+                "priority" => {
+                    let p = v["value"].as_str().and_then(Priority::parse);
+                    live.push(json!({"cmd": "priority", "value": v["value"], "ok": p.is_some(), "atMs": start.elapsed().as_millis() as u64}));
+                    priority = p.unwrap_or(priority);
+                    degrade_at = Instant::now(); // applies on this tick
+                }
+                "bwe" => {
+                    bwe_override = v["kbps"].as_u64().filter(|&k| k > 0);
+                    degrade_at = Instant::now();
                 }
                 "exclude" => {
                     let names: Vec<String> = v["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
@@ -555,16 +634,30 @@ fn main() {
             need_input = 1;
         }
 
+        // ── priority: follow the slowest viewer's estimate, twice a second ──
+        if degrade_at <= Instant::now() {
+            degrade_at = Instant::now() + Duration::from_millis(500);
+            let est = bwe_override.or_else(|| peers.values().filter(|p| p.connected).filter_map(|p| p.bwe_kbps).min());
+            let (kbps, fps) = priority.degrade(est, cap_kbps);
+            // ±10% dead band: every estimate wobbles, the encoder needs no rate change for each.
+            if (kbps as f64 - enc.bitrate as f64 / 1000.0).abs() > cap_kbps as f64 * 0.1 || (kbps == cap_kbps && enc.bitrate != cap_kbps * 1000) {
+                let _ = enc.set_bitrate(kbps * 1000);
+            }
+            target_fps = fps;
+        }
         let t0 = Instant::now();
+        // Fewer frames for quality: the encoder only takes one every 1/target_fps.
+        let pace_ok = target_fps >= FPS || t0 >= next_feed;
+        let need_input_paced = if pace_ok { need_input } else { 0 };
         let nv12 = match &mut source {
-            Source::Screen(s) => s.next(need_input > 0, want_key && last_key.elapsed() >= KEY_MIN_GAP).unwrap_or_else(|e| {
+            Source::Screen(s) => s.next(need_input_paced > 0, want_key && last_key.elapsed() >= KEY_MIN_GAP).unwrap_or_else(|e| {
                 eprintln!("captura: {e}");
                 None
             }),
             Source::Synth(s, next) => {
                 if t0 >= *next {
                     *next = (*next + frame_iv).max(t0);
-                    if need_input > 0 {
+                    if need_input_paced > 0 {
                         capture::tex(&device, s.w, s.h, DXGI_FORMAT_NV12, Some(s.draw())).ok()
                     } else {
                         None
@@ -576,6 +669,8 @@ fn main() {
         };
         if let Some(nv12) = nv12.filter(|_| retry.is_none()) {
             busy = true;
+            let iv = Duration::from_nanos(1_000_000_000 / target_fps.max(1) as u64);
+            next_feed = next_feed.max(t0 - iv) + iv; // on schedule, never a burst after a late frame
             c.captured += 1;
             if want_key && last_key.elapsed() >= KEY_MIN_GAP {
                 enc.force_key();
@@ -631,7 +726,7 @@ fn main() {
                     offered.retain(|&c| c == enc.codec);
                     let ids: Vec<String> = peers.keys().cloned().collect();
                     for id in ids {
-                        let (np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
+                        let (np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered, args.bwe.then_some(cap_kbps));
                         signaling.send(json!({"type": "signal", "to": id, "data": data}));
                         peers.insert(id, np);
                     }
@@ -704,10 +799,20 @@ fn main() {
                     Ok(Output::Event(Event::Connected)) => {
                         p.connected = true;
                         p.tries = 0;
+                        // The pacer smooths to the estimate and adds delay; frames go out as they come (bench RELAY_BWE).
+                        for mid in [p.video, p.audio] {
+                            match p.rtc.direct_api().stream_tx_by_mid(mid, None) {
+                                Some(tx) => tx.set_unpaced(true),
+                                None => eprintln!("espectador {}: sem stream_tx para {mid}", &p.id[..p.id.len().min(6)]),
+                            }
+                        }
                         *want_key = true;
                         eprintln!("espectador {}: conectado", &p.id[..p.id.len().min(6)]);
                     }
                     Ok(Output::Event(Event::KeyframeRequest(_))) => *want_key = true,
+                    Ok(Output::Event(Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. }))) => {
+                        p.bwe_kbps = Some(estimate.as_u64() / 1000);
+                    }
                     Ok(Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected))) => {
                         eprintln!("espectador {}: desconectado", &p.id[..p.id.len().min(6)]);
                     }
@@ -745,7 +850,7 @@ fn main() {
         for id in retry {
             let tries = peers[&id].tries + 1;
             eprintln!("espectador {}: refazendo a conexão (tentativa {tries})", &id[..id.len().min(6)]);
-            let (mut np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered);
+            let (mut np, data) = Peer::offer(&id, addr, enc.codec, profile, &offered, args.bwe.then_some(cap_kbps));
             np.tries = tries;
             signaling.send(json!({"type": "signal", "to": id, "data": data}));
             peers.insert(id, np);
@@ -763,6 +868,20 @@ mod tests {
 
     fn args(v: &[&str]) -> Result<Args, String> {
         parse_args(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn priority_degrades_what_was_asked() {
+        assert_eq!(Priority::Balanced.degrade(None, 8000), (8000, 60));
+        assert_eq!(Priority::Fps.degrade(Some(2000), 8000), (1800, 60));
+        assert_eq!(Priority::Quality.degrade(Some(2000), 8000), (1800, 15));
+        assert_eq!(Priority::Quality.degrade(Some(6000), 8000), (5400, 41));
+        assert_eq!(Priority::Balanced.degrade(Some(6000), 8000), (5400, 60));
+        assert_eq!(Priority::Balanced.degrade(Some(3000), 8000), (2700, 41));
+        assert_eq!(Priority::Balanced.degrade(Some(50_000), 8000), (8000, 60)); // never above the ceiling
+        assert_eq!(Priority::Fps.degrade(Some(100), 8000), (300, 60)); // floor
+        assert_eq!(args(&["--server", "http://x", "--priority", "quality"]).unwrap().priority, Priority::Quality);
+        assert!(args(&["--server", "http://x", "--priority", "x"]).is_err());
     }
 
     #[test]

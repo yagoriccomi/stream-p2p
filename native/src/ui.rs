@@ -158,6 +158,8 @@ slint::slint! {
         in property <bool> show-apps;
         in property <[AudioApp]> apps;
         callback app-toggled(string, bool);
+        in-out property <int> priority-index: 1;
+        callback priority-changed(int);
         out property <length> preview-x: preview.absolute-position.x;
         out property <length> preview-y: preview.absolute-position.y;
         init => { Palette.color-scheme = ColorScheme.dark; }
@@ -196,6 +198,24 @@ slint::slint! {
                     enabled: !root.starting;
                     accessible-label: root.live ? "Trocar fonte" : "O que compartilhar";
                     selected => { root.source-changed(self.current-index); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Quando a rede apertar, priorizar"; color: #a1a1aa; vertical-alignment: center; width: 150px; wrap: word-wrap; }
+                ComboBox {
+                    width: 240px;
+                    model: ["Qualidade (nitidez)", "Balanceado", "FPS (fluidez)"];
+                    current-index <=> root.priority-index;
+                    accessible-label: "Quando a rede apertar, priorizar";
+                    accessible-description: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
+                    selected => { root.priority-changed(self.current-index); }
+                }
+                Text {
+                    width: 558px;
+                    text: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
+                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
                 }
             }
             HorizontalLayout {
@@ -727,11 +747,23 @@ thread_local! {
     static POOL_NOTIFIER: std::cell::RefCell<Option<Notifier>> = const { std::cell::RefCell::new(None) };
 }
 
+/// web/stream.js PRIORITIES, in the ComboBox order; saved by name, balanced when unknown.
+const PRIORITIES: [&str; 3] = ["quality", "balanced", "fps"];
+
+fn priority_path() -> std::path::PathBuf {
+    audio_off_path().with_file_name("native-priority.txt")
+}
+
+fn priority_index(saved: &str) -> i32 {
+    PRIORITIES.iter().position(|p| *p == saved.trim()).unwrap_or(1) as i32
+}
+
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], app: slint::Weak<App>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
     let name = if name.is_empty() { "Transmissor" } else { name };
     let mut a = vec!["--server".to_string(), server.into(), "--name".into(), name.into(), "--audio".into(), audio.into(), "--exit-on-stdin-eof".into()];
     a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
+    a.extend(["--priority".to_string(), priority.into()]);
     a.extend(src.args());
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
     let out = child.stdout.take().unwrap();
@@ -877,6 +909,19 @@ pub fn run(args: &Args) {
             }
         });
     }
+    app.set_priority_index(priority_index(&std::fs::read_to_string(priority_path()).unwrap_or_default()));
+    {
+        let child = child.clone();
+        app.on_priority_changed(move |i| {
+            let p = PRIORITIES[i.clamp(0, 2) as usize];
+            let path = priority_path();
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(&path, p);
+            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+                let _ = writeln!(stdin, "{}", json!({"cmd": "priority", "value": p}));
+            }
+        });
+    }
     {
         let (tx, src_of, child, weak) = (tx.clone(), src_of.clone(), child.clone(), app.as_weak());
         app.on_source_changed(move |i| {
@@ -910,7 +955,7 @@ pub fn run(args: &Args) {
                 return;
             }
             let Some(src) = src_of(a.get_source_index()) else { return };
-            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), weak.clone()) {
+            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], weak.clone()) {
                 Ok(c) => {
                     *child.borrow_mut() = Some(c);
                     a.set_starting(true);
@@ -993,6 +1038,14 @@ pub fn run(args: &Args) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_saved_by_name() {
+        assert_eq!(super::priority_index("fps\n"), 2);
+        assert_eq!(super::priority_index("quality"), 0);
+        assert_eq!(super::priority_index(""), 1);
+        assert_eq!(super::priority_index("x"), 1);
+    }
 
     #[test]
     fn audio_apps_off_by_name() {

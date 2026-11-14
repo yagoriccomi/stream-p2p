@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::format::{Codec as RtpCodec, FormatParams};
 use str0m::media::{Direction, Frequency, MediaKind, Mid};
+use str0m::bwe::Bitrate;
 use str0m::{Candidate, Rtc, RtcConfig};
 
 use crate::encode::{Codec, Profile};
@@ -55,6 +56,8 @@ pub struct Peer {
     pub offered_at: Instant,
     pub connected: bool,
     pub tries: u32,
+    /// Last egress estimate toward this viewer (EgressBitrateEstimate).
+    pub bwe_kbps: Option<u64>,
 }
 
 pub enum Answer {
@@ -69,12 +72,16 @@ impl Peer {
     /// New connection to `id` with an offer; returns the peer and the `signal` data to send.
     /// `codec` is what the encoder makes; `offered` is what this PC encodes, announced in that
     /// order after `codec` (the SDP announces only what the machine does [20]).
-    pub fn offer(id: &str, addr: SocketAddr, codec: Codec, profile: Profile, offered: &[Codec]) -> (Peer, Value) {
-        let mut b = Rtc::builder().clear_codecs().enable_opus(true, false);
+    /// `bwe_kbps`: bandwidth estimation (TWCC) on, starting at that ceiling and reporting below it.
+    pub fn offer(id: &str, addr: SocketAddr, codec: Codec, profile: Profile, offered: &[Codec], bwe_kbps: Option<u32>) -> (Peer, Value) {
+        let mut b = Rtc::builder().clear_codecs().enable_opus(true, false).enable_bwe(bwe_kbps.map(|k| Bitrate::kbps(k as u64)));
         for c in std::iter::once(codec).chain(offered.iter().copied().filter(|&c| c != codec)) {
             add_codec(&mut b, c, profile);
         }
         let mut rtc = b.build(Instant::now());
+        if let Some(k) = bwe_kbps {
+            rtc.bwe().set_bitrate(Bitrate::kbps(300), Bitrate::kbps(k as u64));
+        }
         rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
         let mut api = rtc.sdp_api();
         let video = api.add_media(MediaKind::Video, Direction::SendOnly, Some("native".into()), Some("video".into()), None);
@@ -82,7 +89,7 @@ impl Peer {
         let (offer, pending) = api.apply().expect("offer with media");
         let nid = nid();
         let data = json!({"sdp": {"type": "offer", "sdp": offer.to_sdp_string()}, "nid": nid});
-        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, codec, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0 };
+        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, codec, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, bwe_kbps: None };
         (peer, data)
     }
 
@@ -178,7 +185,7 @@ mod tests {
 
     #[test]
     fn offer_has_video_and_audio_sendonly() {
-        let (_, data) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
+        let (_, data) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264], None);
         let sdp = data["sdp"]["sdp"].as_str().unwrap();
         assert!(sdp.contains("m=video") && sdp.contains("m=audio"));
         assert!(sdp.contains("profile-level-id=42e01f"));
@@ -188,7 +195,7 @@ mod tests {
 
     #[test]
     fn accepts_matching_answer() {
-        let (mut p, data) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
+        let (mut p, data) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264], None);
         let ans = answer_from(&data, 0x42e01f);
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": ans}, "nid": p.nid})), Answer::Ok));
     }
@@ -197,13 +204,13 @@ mod tests {
     /// a=ice-ufrag/pwd. The old presenter panicked here; now it is a refusal.
     #[test]
     fn firefox_like_rejection_is_a_refusal_not_a_panic() {
-        let (mut p, data) = Peer::offer("v1", addr(), Codec::H264, Profile::Main, &[Codec::H264]);
+        let (mut p, data) = Peer::offer("v1", addr(), Codec::H264, Profile::Main, &[Codec::H264], None);
         let ff = "v=0\r\no=mozilla...THIS_IS_SDPARTA-99.0 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 1\r\n\
                   m=video 0 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\na=inactive\r\na=mid:0\r\n\
                   m=audio 0 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=inactive\r\na=mid:1\r\n";
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": ff}, "nid": p.nid})), Answer::Refused(_)));
         // Garbage answers are refusals too, never panics.
-        let (mut p, _) = Peer::offer("v2", addr(), Codec::H264, Profile::Main, &[Codec::H264]);
+        let (mut p, _) = Peer::offer("v2", addr(), Codec::H264, Profile::Main, &[Codec::H264], None);
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": "v=0\r\n"}, "nid": p.nid})), Answer::Refused(_)));
         let _ = data;
     }
@@ -211,7 +218,7 @@ mod tests {
     /// Only what the PC encodes, chosen format first; a viewer without it is a refusal.
     #[test]
     fn offer_order_and_unsupported_viewer() {
-        let (mut p, data) = Peer::offer("v1", addr(), Codec::H265, Profile::ConstrainedBaseline, &[Codec::H264, Codec::H265]);
+        let (mut p, data) = Peer::offer("v1", addr(), Codec::H265, Profile::ConstrainedBaseline, &[Codec::H264, Codec::H265], None);
         let sdp = data["sdp"]["sdp"].as_str().unwrap();
         let m = sdp.lines().find(|l| l.starts_with("m=video")).unwrap();
         assert!(m.contains(&format!("{PT_H265} {} {PT_H264}", PT_H265 + 1)), "{m}");
@@ -222,7 +229,7 @@ mod tests {
 
     #[test]
     fn stale_nid_and_bad_candidates_are_ignored() {
-        let (mut p, _) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
+        let (mut p, _) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264], None);
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": "x"}, "nid": "other"})), Answer::Stale));
         let mdns = json!({"candidate": {"candidate": "candidate:1 1 udp 2122260223 abc.local 5000 typ host", "sdpMid": "0"}, "nid": p.nid});
         assert!(matches!(p.signal(&mdns), Answer::Ok));
@@ -230,7 +237,7 @@ mod tests {
 
     #[test]
     fn retry_deadline_and_backoff() {
-        let (mut p, _) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
+        let (mut p, _) = Peer::offer("v1", addr(), Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264], None);
         let t = p.offered_at;
         assert!(!p.needs_retry(t + Duration::from_secs(9)));
         assert!(p.needs_retry(t + CONNECT_TIMEOUT));
