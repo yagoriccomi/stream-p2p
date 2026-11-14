@@ -64,9 +64,7 @@ struct Args {
     window: Option<isize>,
     exclude: Option<Vec<String>>,
     priority: Priority,
-    // ponytail: off by default. str0m's TWCC estimate put the local e2e at ~1.5 s of latency
-    // (85 ms without it, slice 15a); --priority only reacts to a real link with --bwe on. Find the
-    // cause (probe padding? feedback timing?) before making it the default.
+    // TWCC estimate that drives --priority on a real link; --no-bwe turns it off (A/B latency).
     bwe: bool,
     ui: bool,
     render: ui::Render,
@@ -75,10 +73,10 @@ struct Args {
     exit_on_eof: bool,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--exclude app1,app2] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--priority quality|balanced|fps] [--bwe]";
+const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--exclude app1,app2] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--priority quality|balanced|fps] [--no-bwe]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: false, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: true, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
     if let Ok(v) = std::env::var("SP2P_CODEC") {
         a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
     }
@@ -114,7 +112,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 let v = val()?;
                 a.priority = Priority::parse(&v).ok_or_else(|| format!("--priority inválido: {v}"))?
             }
-            "--bwe" => a.bwe = true,
+            "--no-bwe" => a.bwe = false,
             "--upload" => a.upload_mbps = val()?.parse().ok().filter(|&m: &f64| m > 0.0).ok_or("--upload: Mbps > 0")?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("argumento desconhecido: {k}\n{USAGE}")),
@@ -791,9 +789,20 @@ fn main() {
         // ── network ──
         let mut timeout = Instant::now() + Duration::from_millis(50);
         let drain = |p: &mut Peer, want_key: &mut bool| -> Instant {
+            // str0m's pacer (BWE on) lets one packet out per Input::Timeout and asks for the next
+            // 1 µs later; feeding that here instead of once per loop turn is what kept frames
+            // queued for ~1.5 s (slice 15a). Bounded so a busy pacer can't starve capture.
+            let mut fed = 0;
             loop {
                 match p.rtc.poll_output() {
-                    Ok(Output::Timeout(t)) => return t,
+                    Ok(Output::Timeout(t)) => {
+                        let now = Instant::now();
+                        if t > now + Duration::from_millis(1) || fed >= 2000 {
+                            return t;
+                        }
+                        fed += 1;
+                        let _ = p.rtc.handle_input(Input::Timeout(t.max(now)));
+                    }
                     Ok(Output::Transmit(t)) => {
                         let _ = sock.send_to(&t.contents, t.destination);
                     }

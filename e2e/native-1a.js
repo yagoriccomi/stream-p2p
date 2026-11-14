@@ -32,7 +32,7 @@ import puppeteer from 'puppeteer-core';
 const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
-  switch: { type: 'boolean', default: false }, priority: { type: 'boolean', default: false }, 'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
+  switch: { type: 'boolean', default: false }, priority: { type: 'boolean', default: false }, 'no-bwe': { type: 'boolean', default: false }, 'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
   'measure-ms': { type: 'string' }, codec: { type: 'string' }, fallback: { type: 'boolean', default: false },
   refuse: { type: 'boolean', default: false },
 } });
@@ -128,7 +128,7 @@ async function round(n) {
     server.on('exit', (c) => j(new Error(`servidor saiu (${c}) na porta ${PORT}: ${serverErr.split('\n').find((l) => /Error/.test(l)) ?? serverErr}`)));
   }), 10_000, 'servidor');
   console.error(`[${opt.label}-${n}] servidor na porta ${PORT} em ${Date.now() - serverT0} ms`);
-  const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
+  const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : []), ...(opt['no-bwe'] ? ['--no-bwe'] : [])];
   const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_NO_HW_ENCODER: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
