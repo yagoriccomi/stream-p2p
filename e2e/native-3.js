@@ -7,7 +7,9 @@
 // lateness (packet due out of its buffer to written to the child, sub-ms). Extra RAM: relay working set with its children minus before they joined.
 // Reconnection: the native child is killed and restarted with the same name (the server evicts the
 // ghost, no 409), then the relay is killed and the Chrome child must get video back.
-//   node e2e/native-3.js [--measure-ms 10000] [--loss 0.5]
+//   node e2e/native-3.js [--measure-ms 10000] [--loss 0.5] [--profile main]
+// --profile P: the presenter encodes P (42e01f|42001f|4d001f|main...); the relay must offer its children
+// that same profile-level-id, and both children must still get 1080p.
 // --loss N: the relay drops N % of what its parent sends (SP2P_TEST_LOSS); children must still get
 // >= 50 fps and send at most measureMs/500 + 1 keyframe requests each.
 // Results: e2e/bench/results/s3-1.json. Exit 1 when a done-criterion fails.
@@ -19,7 +21,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
 
-const { values: opt } = parseArgs({ options: { 'measure-ms': { type: 'string', default: '10000' }, loss: { type: 'string', default: '0' } } });
+const { values: opt } = parseArgs({ options: { 'measure-ms': { type: 'string', default: '10000' }, loss: { type: 'string', default: '0' }, profile: { type: 'string', default: '42e01f' } } });
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
 const MEASURE_MS = Number(opt['measure-ms']);
@@ -97,10 +99,10 @@ const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { 
 const profileDir = mkdtempSync(path.join(tmpdir(), 'sp2p-3-'));
 let browser = null;
 const fail = [];
-const result = { at: new Date().toISOString(), measureMs: MEASURE_MS, lossPct: LOSS, limits: { ...LIMITS, childFps: 50, childPlis: MAX_PLIS } };
+const result = { at: new Date().toISOString(), measureMs: MEASURE_MS, lossPct: LOSS, profile: opt.profile, limits: { ...LIMITS, childFps: 50, childPlis: MAX_PLIS } };
 try {
   await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
-  const pres = native(['--name', 'Transmissor', '--synth', '--audio', 'tone', '--upload', '20'], 'pai');
+  const pres = native(['--name', 'Transmissor', '--synth', '--audio', 'tone', '--upload', '20', '--profile', opt.profile], 'pai');
   procs.push(pres);
   await until(() => pres.code(), 15_000, 'convite');
   const code = pres.code();
@@ -150,6 +152,12 @@ try {
   if (rs.relay.connected !== 2) fail.push(`relay com ${rs.relay.connected} filhos conectados`);
   if (!(chrome.fps >= 50)) fail.push(`Chrome ${chrome.fps} fps`);
   if (!(ks.fps >= 50)) fail.push(`filho nativo ${ks.fps} fps`);
+  if (ks.w !== 1920 || ks.h !== 1080) fail.push(`filho nativo ${ks.w}x${ks.h}`);
+  if (chrome.res !== '1920x1080') fail.push(`Chrome ${chrome.res}`);
+  const sent = relay.log.find((l) => l.includes('pai envia H.264'))?.match(/H\.264 (\w+)/)?.[1] ?? '42e01f';
+  result.steady.relayProfile = sent;
+  const want = { main: '4d001f', baseline: '42001f', 'constrained-baseline': '42e01f' }[opt.profile] ?? opt.profile;
+  if (sent !== want) fail.push(`relay oferece ${sent} aos filhos, pai ${want}`);
   if (!(ks.plis <= MAX_PLIS)) fail.push(`filho nativo pediu ${ks.plis} PLIs`);
   if (!(chrome.plis <= MAX_PLIS)) fail.push(`Chrome pediu ${chrome.plis} PLIs`);
   if (!(hopMs < LIMITS.hopMs)) fail.push(`salto ${hopMs} ms`);
