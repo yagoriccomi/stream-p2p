@@ -1,12 +1,13 @@
 //! Stream P2P native presenter (slice 1a): creates a session on the server, prints the invite and
 //! streams the screen (1080p60, H.264) + system audio (Opus) to web viewers.
 //!
-//! native.exe --server <url> [--name N] [--monitor I] [--synth] [--audio system|tone|off]
+//! native.exe --server <url> [--name N] [--monitor I] [--synth] [--audio system|tone|off] [--exclude A,B]
 //!            [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps N] [--upload MBPS]
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //!   | {"cmd":"source","monitor":I} | {"cmd":"source","window":HWND} | {"cmd":"source","synth":true}
 //!     (the live source switch: same peers, new capture; the encoder reopens only on a new size)
+//!   | {"cmd":"exclude","names":["Discord"]} (apps left out of the screen's sound, live; --exclude at start)
 //! stderr: the log (catalog §2.9 plan-B messages included).
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
 //! headless as a child process, so the 1a path is what streams.
@@ -57,6 +58,7 @@ struct Args {
     kbps: u32,
     upload_mbps: f64,
     window: Option<isize>,
+    exclude: Option<Vec<String>>,
     ui: bool,
     render: ui::Render,
     bench: Option<u64>,
@@ -64,10 +66,10 @@ struct Args {
     exit_on_eof: bool,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
+const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--exclude app1,app2] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false };
     if let Ok(v) = std::env::var("SP2P_CODEC") {
         a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
     }
@@ -87,6 +89,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--synth" => a.synth = true,
             "--exit-on-stdin-eof" => a.exit_on_eof = true,
             "--audio" => a.audio = val()?.to_string(),
+            // Apps left out of the screen's sound, by executable name without .exe ("" = none).
+            "--exclude" => a.exclude = Some(val()?.split(',').map(str::trim).filter(|n| !n.is_empty()).map(String::from).collect()),
             "--profile" => {
                 let v = val()?;
                 a.profile = Profile::parse(&v).ok_or_else(|| format!("--profile inválido: {v}"))?
@@ -272,7 +276,7 @@ fn main() {
     // Plan B by necessity (not --encoder software): the window warns after the invite [ADR §2.9].
     let no_gpu = enc.software && !args.software;
     eprintln!("codificador: {} {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.codec.label(), enc.name, args.kbps, profile.level_id());
-    let mut audio = audio::Audio::new(&args.audio, args.window);
+    let mut audio = audio::Audio::new(&args.audio, args.window, args.exclude.clone());
 
     let sock = net::bind().unwrap_or_else(|e| {
         eprintln!("erro: UDP: {e}");
@@ -464,6 +468,11 @@ fn main() {
                     c.max_out_gap_ms = 0.0;
                     watch_gap_until = Some(Instant::now() + Duration::from_secs(1));
                     live.push(json!({"cmd": "bitrate", "kbps": kbps, "ok": r.is_ok(), "error": r.err(), "applyMs": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                }
+                "exclude" => {
+                    let names: Vec<String> = v["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+                    live.push(json!({"cmd": "exclude", "names": names, "atMs": start.elapsed().as_millis() as u64}));
+                    audio.set_exclude(names);
                 }
                 "fault" => inject += v["n"].as_u64().unwrap_or(1) as u32,
                 "source" => {
@@ -769,6 +778,7 @@ mod tests {
         let u = args(&["--server", "http://x", "--ui", "--render", "swapchain", "--window", "1234"]).unwrap();
         assert_eq!((u.ui, u.render, u.window), (true, ui::Render::Swapchain, Some(1234)));
         assert!(args(&["--server", "http://x", "--render", "gdi"]).is_err());
+        assert_eq!(args(&["--server", "http://x", "--exclude", "Discord, WhatsApp,"]).unwrap().exclude, Some(vec!["Discord".into(), "WhatsApp".into()]));
     }
 
     /// Tests that set process-wide env vars run one at a time.

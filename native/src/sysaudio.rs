@@ -29,7 +29,7 @@ const MAX_LAG: usize = RATE / 5 * CHANNELS; // an app 200 ms ahead of the slowes
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 // Apps (executable name without .exe) left out of the full-screen mix. Changing it applies to a
 // running capture within one tick: EXCLUDE_VER tells the mixer to look again.
-static EXCLUDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) static EXCLUDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static EXCLUDE_VER: AtomicU32 = AtomicU32::new(0);
 
 #[link(name = "user32")]

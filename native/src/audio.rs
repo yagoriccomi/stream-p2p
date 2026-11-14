@@ -23,21 +23,24 @@ pub struct Audio {
     enc: OpusEncoder,
     pub samples: u64, // per channel, sent so far: the RTP clock
     pkt: Vec<u8>,
+    window: Option<isize>,
+    exclude: Option<Vec<String>>,
 }
 
 impl Audio {
     /// `kind`: "system" | "tone" | "off"; `window`: the shared window's HWND, whose program alone
     /// is heard. System audio failing is not fatal (catalog §2.9): the stream goes on with video
     /// and silence, and the log says why.
-    pub fn new(kind: &str, window: Option<isize>) -> Audio {
+    /// `exclude`: app names left out of the screen's sound (a window is its program alone).
+    pub fn new(kind: &str, window: Option<isize>, exclude: Option<Vec<String>>) -> Audio {
         let src = match kind {
             "tone" => Source::Tone(0),
             "off" => Source::Off,
-            _ => system(window),
+            _ => system(window, exclude.clone()),
         };
         let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio).expect("opus");
         enc.set_bitrate(Bitrate::BitsPerSecond(std::num::NonZeroU32::new(KBPS * 1000).unwrap()));
-        Audio { src, queue: VecDeque::new(), enc, samples: 0, pkt: vec![0; 1500] }
+        Audio { src, queue: VecDeque::new(), enc, samples: 0, pkt: vec![0; 1500], window, exclude }
     }
 
     /// Next 20 ms Opus packet.
@@ -73,19 +76,33 @@ impl Audio {
 /// the screen goes back to everything but this app. Tone and off stay as they are.
 impl Audio {
     pub fn retarget(&mut self, window: Option<isize>) {
+        self.window = window;
         if matches!(self.src, Source::System(_)) {
-            self.src = system(window);
+            self.src = system(window, self.exclude.clone());
+        }
+    }
+
+    /// Apps left out of the screen's sound, live. Already mixing per app: the mixer picks the list
+    /// up within a tick; otherwise the capture restarts as a mix (one short gap of silence).
+    pub fn set_exclude(&mut self, names: Vec<String>) {
+        let mixing = self.exclude.is_some() && self.window.is_none();
+        self.exclude = Some(names.clone());
+        match &self.src {
+            Source::System(_) if mixing => crate::sysaudio::set_exclude(names),
+            Source::System(_) => self.src = system(self.window, self.exclude.clone()),
+            _ => {}
         }
     }
 }
 
-fn system(window: Option<isize>) -> Source {
+fn system(window: Option<isize>, exclude: Option<Vec<String>>) -> Source {
     let (tx, rx) = mpsc::channel();
     let r = match window {
         Some(h) => crate::sysaudio::start(tx.clone(), Some(h as u64), None, None).map(|_| "da janela compartilhada").or_else(|e| {
             eprintln!("áudio: som da janela falhou ({e}); usando o som do sistema");
             crate::sysaudio::start(tx, None, None, None).map(|_| "do sistema (loopback, sem o próprio app)")
         }),
+        None if exclude.is_some() => crate::sysaudio::start(tx, None, None, exclude).map(|_| "do sistema, app por app (sem os desligados)"),
         None => crate::sysaudio::start(tx, None, None, None).map(|_| "do sistema (loopback, sem o próprio app)"),
     };
     match r {
@@ -112,10 +129,23 @@ impl Drop for Audio {
 mod tests {
     #[test]
     fn tone_encodes_20ms_packets() {
-        let mut a = super::Audio::new("tone", None);
+        let mut a = super::Audio::new("tone", None, None);
         let p = a.next();
         assert!(p.len() > 10, "opus packet: {} bytes", p.len());
         assert_eq!(a.samples, 960);
+    }
+
+    #[test]
+    fn exclude_list_reaches_the_mixer_live() {
+        let now = || crate::sysaudio::EXCLUDE.lock().unwrap().clone();
+        let mut a = super::Audio::new("system", None, Some(vec!["Discord".into()]));
+        assert!(matches!(a.src, super::Source::System(_)));
+        assert_eq!(now(), ["Discord"]);
+        a.set_exclude(vec!["WhatsApp".into()]); // same capture, new list
+        assert_eq!(now(), ["WhatsApp"]);
+        let mut b = super::Audio::new("tone", None, None);
+        b.set_exclude(vec!["x".into()]); // a tone stays a tone
+        assert!(matches!(b.src, super::Source::Tone(_)));
     }
 
     #[test]
