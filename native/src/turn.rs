@@ -523,7 +523,7 @@ impl Relays {
                         eprintln!("TURN: {remote} ({}) sem alocação; tentando {} {}", a.kind.name(), t.kind.name(), t.addr);
                         next.push((std::mem::take(&mut a.rest), std::mem::take(&mut a.user), std::mem::take(&mut a.pass), a.gen));
                     }
-                    None => eprintln!("TURN: {remote} ({}) sem alocação; desistindo", a.kind.name()),
+                    None => eprintln!("TURN: {remote} ({}) sem alocação; sem outro transporte", a.kind.name()),
                 }
                 return false;
             }
