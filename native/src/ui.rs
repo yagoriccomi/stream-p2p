@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -809,6 +809,39 @@ fn voice_cmd(c: &mut Child, a: &App) {
     cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down(), "master": master, "out": out}));
 }
 
+/// Window state (slice 15b): "x y w h maximized" in physical pixels, in the Tauri app's folder
+/// (slice 9 keeps server.txt there too). ponytail: one window, one line; add keys when there are more.
+fn placement_file() -> std::path::PathBuf {
+    std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("app.streamp2p.desktop").join("native-window.txt")
+}
+
+fn parse_placement(s: &str) -> Option<(i32, i32, u32, u32, bool)> {
+    let v: Vec<i64> = s.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()?;
+    let [x, y, w, h, m] = v[..] else { return None };
+    (w >= 200 && h >= 200).then_some((x as i32, y as i32, w as u32, h as u32, m == 1))
+}
+
+fn restore_placement(a: &App) {
+    let Some((x, y, w, h, max)) = std::fs::read_to_string(placement_file()).ok().as_deref().and_then(parse_placement) else { return };
+    // A monitor that is gone would open the window off screen: keep Windows' default then.
+    let on_screen = unsafe { !MonitorFromPoint(windows::Win32::Foundation::POINT { x: x + 40, y: y + 20 }, MONITOR_DEFAULTTONULL).is_invalid() };
+    if on_screen {
+        a.window().set_position(slint::PhysicalPosition::new(x, y));
+    }
+    a.window().set_size(slint::PhysicalSize::new(w, h));
+    a.window().set_maximized(max);
+}
+
+fn save_placement(a: &App) {
+    let win = a.window();
+    if win.is_minimized() {
+        return; // -32000: nothing worth restoring
+    }
+    let (p, z) = (win.position(), win.size());
+    let path = placement_file();
+    let _ = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&path, format!("{} {} {} {} {}", p.x, p.y, z.width, z.height, win.is_maximized() as u8)));
+}
+
 /// One stdin line to the presenter child (main.rs reads JSON commands).
 fn cmd(c: &mut Child, v: serde_json::Value) {
     use std::io::Write;
@@ -948,6 +981,16 @@ pub fn run(args: &Args) {
         _ => 0,
     };
     let app = App::new().unwrap();
+    restore_placement(&app);
+    {
+        let weak = app.as_weak();
+        app.window().on_close_requested(move || {
+            if let Some(a) = weak.upgrade() {
+                save_placement(&a);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     let names: Vec<slint::SharedString> = list.iter().map(|(_, n)| n.into()).collect();
     app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
     app.set_source_index(first as i32);
@@ -1146,6 +1189,16 @@ pub fn run(args: &Args) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_parse() {
+        assert_eq!(parse_placement("-10 20 1440 900 1"), Some((-10, 20, 1440, 900, true)));
+        assert_eq!(parse_placement("0 0 1000 820 0
+"), Some((0, 0, 1000, 820, false)));
+        assert_eq!(parse_placement("0 0 10 10 0"), None, "too small to be a real window");
+        assert_eq!(parse_placement("0 0 1000"), None);
+        assert_eq!(parse_placement("a b c d e"), None);
+    }
 
     #[test]
     fn letterbox_centers_and_fits() {
