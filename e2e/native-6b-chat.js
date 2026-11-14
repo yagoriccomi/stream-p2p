@@ -141,6 +141,16 @@ try {
     cmd({ cmd: 'cancelRequest' });
     await until('fila vazia', () => !ev.session.queue.length);
   });
+  // What ui::toggle_mic (the tray's "Silenciar mic") sends to the child.
+  await step('silenciar mic (bandeja)', async () => {
+    const mine = () => ev.session.members.find((m) => m.id === ev.me);
+    cmd({ cmd: 'voice', mic: true });
+    await until('mic do nativo ligado', () => mine()?.mic === true);
+    cmd({ cmd: 'voice', mic: false });
+    await until('nativo vê o mic desligado', () => mine()?.mic === false);
+    const row = () => page.$$eval('#people li, #people .person', (l) => l.map((e) => e.textContent).find((t) => t.includes('Janela')) ?? '').catch(() => '');
+    await until('web vê "microfone desligado"', async () => (await row()).includes('microfone desligado'));
+  });
   await step('silenciar para todos', async () => {
     if (!member('Navegador').mic) await page.click('#f-mic');
     await until('mic da web ligado', () => member('Navegador')?.mic);

@@ -809,6 +809,15 @@ fn voice_cmd(c: &mut Child, a: &App) {
     cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down(), "master": master, "out": out}));
 }
 
+/// "Silenciar mic" of the tray: same as the M key / mic button, so the child gets `{"cmd":"voice","mic"}`
+/// and the server `{"type":"mic"}`. ponytail: the tray is slice 9 (shell.rs, not in this base); on
+/// merge, its `Remote::Mute` arm calls this instead of the "ainda não tem voz" log line.
+#[allow(dead_code)]
+pub fn toggle_mic(a: &App) {
+    a.set_mic_on(!a.get_mic_on());
+    a.invoke_voice_changed();
+}
+
 /// Window state (slice 15b): "x y w h maximized" in physical pixels, in the Tauri app's folder
 /// (slice 9 keeps server.txt there too). ponytail: one window, one line; add keys when there are more.
 fn placement_file() -> std::path::PathBuf {
