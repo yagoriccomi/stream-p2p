@@ -529,9 +529,10 @@ fn main() {
             relays.add(servers);
         }
         relays.tick();
-        // Catalog §2.9: UDP, TCP and TLS all failed and a viewer still does not connect (a direct
-        // connection never gets here). Once per outage; "retry" allocates again.
-        let stuck = peers.values().any(|p| !p.connected && p.offered_at.elapsed() >= Duration::from_secs(3));
+        // Catalog §2.9: UDP, TCP and TLS all failed and a viewer only TURN can carry still does
+        // not connect (Peer::needs_turn; a slow direct connect is not this). Once per outage;
+        // "retry" allocates again.
+        let stuck = peers.values().any(|p| p.needs_turn(Instant::now()));
         if !relays.down() {
             turn_warned = false;
         } else if stuck && !turn_warned {
