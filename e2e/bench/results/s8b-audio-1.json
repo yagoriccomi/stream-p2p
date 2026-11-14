@@ -1,0 +1,168 @@
+{
+  "label": "s8b-audio-1",
+  "at": "2026-11-14T00:12:14.441Z",
+  "viewer": "edge Edg/157.0.4341.46",
+  "source": "synth 1080p60 + relógio",
+  "offeredProfile": "42e01f",
+  "noHw": false,
+  "measureMs": 10000,
+  "firstFrameMs": 977,
+  "steady": {
+    "resolution": "1920x1080",
+    "fps": 59.5,
+    "kbps": 8207,
+    "freezes": 0,
+    "lost": 0,
+    "codec": "video/H264 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    "latencyMs": {
+      "median": 81,
+      "p95": 91,
+      "samples": 84
+    },
+    "audio": {
+      "kbps": 1,
+      "packetsPerS": 49.8,
+      "samplesPerS": 47847,
+      "level": 0
+    },
+    "presenter": {
+      "workingSetMB": 79,
+      "peakWorkingSetMB": 80.6,
+      "cpuMs": 1921.875,
+      "cpuPctOfOneCore": 8.3
+    },
+    "viewerBuffer": {
+      "jitterBufferTargetMs": 59,
+      "showTimeMs": 60
+    },
+    "maxFrameGap": {
+      "maxGapMs": 36,
+      "frames": 593
+    }
+  },
+  "liveBitrate": [
+    {
+      "kbps": 4000,
+      "viewer": {
+        "maxGapMs": 21,
+        "frames": 132
+      }
+    },
+    {
+      "kbps": 8000,
+      "viewer": {
+        "maxGapMs": 28,
+        "frames": 130
+      }
+    }
+  ],
+  "encoderFaults": [
+    {
+      "injected": 1,
+      "viewer": {
+        "maxGapMs": 35,
+        "frames": 159
+      }
+    },
+    {
+      "injected": 2,
+      "viewer": {
+        "maxGapMs": 111,
+        "frames": 156
+      }
+    }
+  ],
+  "afterFaults": {
+    "resolution": "1920x1080",
+    "framesSinceSteady": 728
+  },
+  "presenterStats": {
+    "audioSamples": 1732800,
+    "audioSource": "system",
+    "bitrate": 8000000,
+    "bytes": 34993397,
+    "captured": 2154,
+    "code": "wqzj-u4",
+    "connected": 1,
+    "dropped": 3,
+    "encodeMsAvg": 6.019548256624827,
+    "encoded": 2151,
+    "encoder": "NVIDIA H.264 Encoder MFT",
+    "faults": 3,
+    "h": 1080,
+    "hostSendErr": 0,
+    "keys": 1,
+    "live": [
+      {
+        "applyMs": 0.0108,
+        "atMs": 17024,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 4000,
+        "maxEncoderGapMs": 19.1464,
+        "ok": true
+      },
+      {
+        "applyMs": 0.0068000000000000005,
+        "atMs": 20037,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 8000,
+        "maxEncoderGapMs": 22.8984,
+        "ok": true
+      },
+      {
+        "atMs": 26162,
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 72.1086
+      }
+    ],
+    "peers": 1,
+    "profile": "42e01f",
+    "recreates": 1,
+    "relayed": [],
+    "skipped": 0,
+    "software": false,
+    "turn": {
+      "noPerm": 0,
+      "recvd": 0,
+      "sent": 0,
+      "stale": 0
+    },
+    "turnDown": false,
+    "w": 1920
+  },
+  "presenterLog": [
+    "codificador: NVIDIA H.264 Encoder MFT (1920x1080",
+    "@60, 8000 kbps, perfil 42e01f)",
+    "áudio: não conseguimos acessar o áudio (acesso negado (SP2P_AUDIO_FAIL)); transmitindo só vídeo e tentando de novo",
+    "rede: 192.",
+    "168.0.250:52203 (UDP)",
+    "servidor: conectado",
+    "TURN: nenhum servidor TURN em /ice.json; só conexão direta",
+    "transmissão: iniciada (1080p60)",
+    "espectador f86f3f: oferta enviada",
+    "áudio: ainda sem acesso (acesso negado (SP2P_AUDIO_FAIL)); de novo em 1 s",
+    "espectador f86f3f: conectado",
+    "espectador f86f3f: conexão direta",
+    "áudio: ainda sem acesso (acesso negado (SP2P_AUDIO_FAIL)); de novo em 2 s",
+    "áudio: ainda sem acesso (acesso negado (SP2P_AUDIO_FAIL)); de novo em 4 s",
+    "áudio: ainda sem acesso (acesso negado (SP2P_AUDIO_FAIL)); de novo em 5 s",
+    "áudio: ainda sem acesso (acesso negado (SP2P_AUDIO_FAIL)); de novo em 5 s",
+    "áudio: ainda sem acesso (acesso negado (SP2P_AUDIO_FAIL)); de novo em 5 s",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "aviso: O codificador falhou, reiniciando (",
+    "falha injetada (teste) (0x8000FFFF))",
+    "áudio: ainda sem acesso (acesso negado (SP2P_AUDIO_FAIL)); de novo em 5 s",
+    "áudio: som do sistema (loopback, sem o próprio app)"
+  ],
+  "notices": [
+    "Aviso: Não conseguimos acessar o áudio. Confira as permissões do Windows."
+  ],
+  "outage": {
+    "sourceWhileDenied": "retrying"
+  },
+  "failures": []
+}
