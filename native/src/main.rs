@@ -7,7 +7,7 @@
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //! stderr: the log (catalog §2.9 plan-B messages included).
 //!   {"cmd":"chat"|"rename"|"passTurn"|"mod",..} and `Evento: <json>` lines on stdout (slice 6b, room.rs)
-//!   {"cmd":"voice","mic"?,"ptt"?,"pttDown"?,"deaf"?,"volume"?:{"id","v"}} (slice 6, voice.rs)
+//!   {"cmd":"voice","mic"?,"ptt"?,"pttDown"?,"deaf"?,"volume"?:{"id","v"},"master"?,"out"?} (slice 6/15b, voice.rs)
 //! --voice mic|tone|off: the session voice mesh (default mic); --voice-aec off: Raw mic, no AEC/NS.
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
 //! headless as a child process, so the 1a path is what streams.

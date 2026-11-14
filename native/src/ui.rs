@@ -116,6 +116,12 @@ slint::slint! {
         in-out property <bool> ptt;
         in-out property <bool> ptt-down;
         callback voice-changed();
+        // Mixer (web dlg-audio): "Voz da sessão" 0..2 (50 on the slider = 100 %, up to 200 % boost),
+        // its mute, and the output device ("Padrão do sistema" first).
+        in-out property <float> voice-level: 1;
+        in-out property <bool> voice-muted;
+        in property <[string]> outputs: ["Padrão do sistema"];
+        in-out property <int> output-index;
         // Session (slice 6b): people with volume/actions, chat and rename, through the child's stdin.
         in property <[Person]> people;
         in property <[string]> chat;
@@ -249,6 +255,36 @@ slint::slint! {
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
+                Text { text: "Mixer"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Voz da sessão"; color: #a1a1aa; vertical-alignment: center; width: 110px; }
+                    Slider {
+                        minimum: 0; maximum: 100; value: root.voice-level * 50; // web LISTEN_SCALE: 50 = 100 %
+                        accessible-label: "Volume da voz";
+                        changed(v) => { root.voice-level = v / 50; root.voice-changed(); }
+                    }
+                    Text { text: round(root.voice-level * 50); color: #f2f2f4; vertical-alignment: center; width: 28px; accessible-role: none; }
+                    Button {
+                        text: root.voice-muted ? "Ouvir voz" : "Silenciar voz";
+                        accessible-label: "Silenciar voz";
+                        accessible-checkable: true;
+                        accessible-checked: root.voice-muted;
+                        checkable: true;
+                        checked <=> root.voice-muted;
+                        clicked => { root.voice-changed(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Saída"; color: #a1a1aa; vertical-alignment: center; width: 110px; }
+                    ComboBox {
+                        model: root.outputs;
+                        current-index <=> root.output-index;
+                        accessible-label: "Saída";
+                        selected => { root.voice-changed(); }
+                    }
+                }
                 Text { text: "Na sessão"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
                 HorizontalLayout {
                     spacing: 8px;
@@ -734,7 +770,10 @@ thread_local! {
 
 /// Voice state of the window to the presenter child (stdin `{"cmd":"voice",..}`, main.rs).
 fn voice_cmd(c: &mut Child, a: &App) {
-    cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down()}));
+    let master = if a.get_voice_muted() { 0.0 } else { a.get_voice_level() };
+    let i = a.get_output_index(); // 0 = "Padrão do sistema"
+    let out = if i > 0 { OUTS.with(|o| o.borrow().get(i as usize - 1).cloned()).unwrap_or_default() } else { String::new() };
+    cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down(), "master": master, "out": out}));
 }
 
 /// One stdin line to the presenter child (main.rs reads JSON commands).
@@ -750,6 +789,8 @@ thread_local! {
     static CHAT: std::rc::Rc<slint::VecModel<slint::SharedString>> = Default::default();
     static VOLS: std::cell::RefCell<std::collections::HashMap<String, f32>> = Default::default();
     static SESSION: std::cell::RefCell<(serde_json::Value, String)> = Default::default();
+    /// Output device ids, in the order of the "Saída" list after "Padrão do sistema".
+    static OUTS: std::cell::RefCell<Vec<String>> = Default::default();
 }
 
 fn render_people(a: &App) {
@@ -862,6 +903,11 @@ pub fn run(args: &Args) {
     app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
     app.set_source_index(first as i32);
     app.set_name(args.name.clone().into());
+    // ponytail: the output list is read once at start; a device plugged in later needs a restart.
+    let outs = crate::voice::outputs();
+    let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
+    app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
+    OUTS.with(|o| *o.borrow_mut() = outs.into_iter().map(|(id, _)| id).collect());
 
     let renders = Arc::new(AtomicU64::new(0));
     {

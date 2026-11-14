@@ -50,9 +50,10 @@ struct Queue {
     primed: bool,
 }
 
-/// Next `n` output samples: each primed voice × its volume, summed and clipped. Deafened drains
-/// the queues and plays silence (the voices stay in sync for when you listen again).
-fn mix(qs: &mut HashMap<String, Queue>, n: usize, deaf: bool) -> Vec<f32> {
+/// Next `n` output samples: each primed voice × its volume × `master` (the mixer's "Voz da
+/// sessão", 0..2 like the web: above 1 is the boost), summed and clipped. Deafened drains the
+/// queues and plays silence (the voices stay in sync for when you listen again).
+fn mix(qs: &mut HashMap<String, Queue>, n: usize, deaf: bool, master: f32) -> Vec<f32> {
     let mut out = vec![0f32; n];
     for q in qs.values_mut() {
         if !q.primed && q.buf.len() >= PRIME {
@@ -63,7 +64,7 @@ fn mix(qs: &mut HashMap<String, Queue>, n: usize, deaf: bool) -> Vec<f32> {
         }
         let take = q.buf.len().min(n);
         for (o, s) in out.iter_mut().zip(q.buf.drain(..take)) {
-            *o += s * q.vol;
+            *o += s * q.vol * master;
         }
         q.primed = !q.buf.is_empty(); // ran dry: buffer again before resuming
     }
@@ -77,6 +78,7 @@ fn mix(qs: &mut HashMap<String, Queue>, n: usize, deaf: bool) -> Vec<f32> {
 struct Mix {
     qs: HashMap<String, Queue>,
     deaf: bool,
+    master: f32,
 }
 
 /// Running mean square of what went through (energy for stats and the e2e).
@@ -139,6 +141,9 @@ pub struct Voice {
     mix: Arc<Mutex<Mix>>,
     volumes: HashMap<String, f32>,
     stop: Arc<AtomicBool>,
+    /// Output device id ("" = Windows' default communications output) and its render thread's stop.
+    out: String,
+    out_stop: Arc<AtomicBool>,
     sent: Energy,
     sent_packets: u64,
     pub aec: Option<bool>,
@@ -149,7 +154,7 @@ impl Voice {
     /// the voice goes on listen-only / send-only.
     pub fn new(kind: &str, aec: bool) -> Voice {
         let stop = Arc::new(AtomicBool::new(false));
-        let mix = Arc::new(Mutex::new(Mix { qs: HashMap::new(), deaf: false }));
+        let mix = Arc::new(Mutex::new(Mix { qs: HashMap::new(), deaf: false, master: 1.0 }));
         let mut aec_on = None;
         let src = match kind {
             "tone" => MicSrc::Tone(0),
@@ -180,19 +185,28 @@ impl Voice {
                 }
             }
         };
-        let (m, s) = (mix.clone(), stop.clone());
+        let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).expect("opus");
+        enc.set_bitrate(Bitrate::BitsPerSecond(std::num::NonZeroU32::new(KBPS * 1000).unwrap()));
+        let mut v = Voice {
+            me: String::new(), peers: HashMap::new(), src, mic_q: VecDeque::new(), enc, pkt: vec![0; 1500], samples: 0,
+            next: Instant::now(), mic: kind != "off", ptt: false, ptt_down: false, mix, volumes: HashMap::new(), stop,
+            out: String::new(), out_stop: Arc::new(AtomicBool::new(false)), sent: Energy::default(), sent_packets: 0, aec: aec_on,
+        };
+        v.play();
+        v
+    }
+
+    /// (Re)starts the render thread on `self.out`; the old one stops within 100 ms.
+    /// ponytail: the mic's AEC reference stays the default output; a chosen output only plays.
+    fn play(&mut self) {
+        self.out_stop.store(true, Ordering::SeqCst);
+        self.out_stop = Arc::new(AtomicBool::new(false));
+        let (m, s, out) = (self.mix.clone(), self.out_stop.clone(), self.out.clone());
         std::thread::spawn(move || {
-            if let Err(e) = render_thread(m, s) {
+            if let Err(e) = render_thread(m, s, &out) {
                 eprintln!("voz: sem saída de som ({e}); as vozes não tocam");
             }
         });
-        let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).expect("opus");
-        enc.set_bitrate(Bitrate::BitsPerSecond(std::num::NonZeroU32::new(KBPS * 1000).unwrap()));
-        Voice {
-            me: String::new(), peers: HashMap::new(), src, mic_q: VecDeque::new(), enc, pkt: vec![0; 1500], samples: 0,
-            next: Instant::now(), mic: kind != "off", ptt: false, ptt_down: false, mix, volumes: HashMap::new(), stop,
-            sent: Energy::default(), sent_packets: 0, aec: aec_on,
-        }
     }
 
     /// Members changed (session snapshot): drop who left, offer to who is new and has a higher id.
@@ -268,14 +282,20 @@ impl Voice {
         self.mix.lock().unwrap().qs.clear();
     }
 
-    /// stdin `{"cmd":"voice", "mic"?, "ptt"?, "pttDown"?, "deaf"?, "volume"?: {"id", "v": 0..2}}`.
+    /// stdin `{"cmd":"voice", "mic"?, "ptt"?, "pttDown"?, "deaf"?, "volume"?: {"id", "v": 0..2},
+    /// "master"?: 0..2, "out"?: device id ("" = default)}`.
     pub fn command(&mut self, v: &Value) {
         let b = |k: &str| v[k].as_bool();
         self.mic = b("mic").unwrap_or(self.mic);
         self.ptt = b("ptt").unwrap_or(self.ptt);
         self.ptt_down = b("pttDown").unwrap_or(self.ptt_down);
+        if let Some(out) = v["out"].as_str().filter(|o| *o != self.out) {
+            self.out = out.to_string();
+            self.play();
+        }
         let mut m = self.mix.lock().unwrap();
         m.deaf = b("deaf").unwrap_or(m.deaf);
+        m.master = v["master"].as_f64().map_or(m.master, |x| x.clamp(0.0, 2.0) as f32);
         if let (Some(id), Some(vol)) = (v["volume"]["id"].as_str(), v["volume"]["v"].as_f64()) {
             let vol = vol.clamp(0.0, 2.0) as f32;
             self.volumes.insert(id.to_string(), vol);
@@ -289,7 +309,7 @@ impl Voice {
         let peers: serde_json::Map<String, Value> = self.peers.iter().map(|(id, p)| {
             (id.clone(), json!({"connected": p.connected, "packets": p.packets, "recv": p.recv.json()}))
         }).collect();
-        json!({"mic": self.mic, "ptt": self.ptt, "pttDown": self.ptt_down, "deaf": self.mix.lock().unwrap().deaf,
+        json!({"mic": self.mic, "ptt": self.ptt, "pttDown": self.ptt_down, "deaf": self.mix.lock().unwrap().deaf, "master": self.mix.lock().unwrap().master, "out": self.out,
             "sending": sending(self.mic, self.ptt, self.ptt_down), "aec": self.aec,
             "sentPackets": self.sent_packets, "sent": self.sent.json(), "peers": peers})
     }
@@ -421,7 +441,23 @@ impl Voice {
 impl Drop for Voice {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.out_stop.store(true, Ordering::SeqCst);
     }
+}
+
+/// Active outputs as (id, name), for the mixer's "Saída" (web: enumerateDevices 'audiooutput').
+/// Own MTA thread: the window thread is STA.
+pub fn outputs() -> Vec<(String, String)> {
+    std::thread::spawn(|| {
+        use wasapi::*;
+        if initialize_mta().is_err() {
+            return vec![];
+        }
+        let Ok(list) = DeviceEnumerator::new().and_then(|e| e.get_device_collection(&Direction::Render)) else { return vec![] };
+        (&list).into_iter().flatten().filter_map(|d| Some((d.get_id().ok()?, d.get_friendlyname().ok()?))).collect()
+    })
+    .join()
+    .unwrap_or_default()
 }
 
 fn short(id: &str) -> &str {
@@ -470,12 +506,14 @@ fn mic_thread(out: Sender<Vec<f32>>, aec: bool, stop: Arc<AtomicBool>, ready: &S
     Ok(())
 }
 
-/// Default output, 48 kHz mono f32: every 10 ms, fill what the device has room for from the mix.
-fn render_thread(shared: Arc<Mutex<Mix>>, stop: Arc<AtomicBool>) -> Result<(), String> {
+/// Output `out` ("" = default communications), 48 kHz mono f32: every 10 ms, fill what the device
+/// has room for from the mix.
+fn render_thread(shared: Arc<Mutex<Mix>>, stop: Arc<AtomicBool>, out: &str) -> Result<(), String> {
     use wasapi::*;
     let err = |e: WasapiError| e.to_string();
     initialize_mta().ok().map_err(|e| e.to_string())?;
-    let device = DeviceEnumerator::new().map_err(err)?.get_default_device_for_role(&Direction::Render, &Role::Communications).map_err(err)?;
+    let en = DeviceEnumerator::new().map_err(err)?;
+    let device = if out.is_empty() { en.get_default_device_for_role(&Direction::Render, &Role::Communications) } else { en.get_device(out) }.map_err(err)?;
     let mut client = device.get_iaudioclient().map_err(err)?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, RATE, 1, None);
     client.initialize_client(&format, &Direction::Render, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 400_000 }).map_err(err)?;
@@ -488,7 +526,7 @@ fn render_thread(shared: Arc<Mutex<Mix>>, stop: Arc<AtomicBool>) -> Result<(), S
         if room == 0 {
             continue;
         }
-        let pcm = { let mut m = shared.lock().unwrap(); let deaf = m.deaf; mix(&mut m.qs, room, deaf) };
+        let pcm = { let mut m = shared.lock().unwrap(); let (deaf, master) = (m.deaf, m.master); mix(&mut m.qs, room, deaf, master) };
         let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
         writer.write_to_device(room, &bytes, None).map_err(err)?;
     }
@@ -514,14 +552,29 @@ mod tests {
         qs.insert("a".to_string(), Queue { buf: vec![0.5; PRIME].into(), vol: 1.0, primed: false });
         qs.insert("b".to_string(), Queue { buf: vec![0.5; PRIME].into(), vol: 0.5, primed: false });
         qs.insert("c".to_string(), Queue { buf: vec![0.5; 10].into(), vol: 1.0, primed: false }); // not primed yet
-        let out = mix(&mut qs, 4, false);
+        let out = mix(&mut qs, 4, false, 1.0);
         assert!((out[0] - 0.75).abs() < 1e-6, "{out:?}");
         assert_eq!(qs["c"].buf.len(), 10);
-        let out = mix(&mut qs, 4, true);
+        let out = mix(&mut qs, 4, false, 0.5);
+        assert!((out[0] - 0.375).abs() < 1e-6, "{out:?}");
+        let out = mix(&mut qs, 4, true, 1.0);
         assert_eq!(out, vec![0.0; 4]);
-        assert_eq!(qs["a"].buf.len(), PRIME - 8, "deafened still drains");
+        assert_eq!(qs["a"].buf.len(), PRIME - 12, "deafened still drains");
         qs.get_mut("a").unwrap().vol = 4.0;
-        assert_eq!(mix(&mut qs, 1, false)[0], 1.0, "clipped");
+        assert_eq!(mix(&mut qs, 1, false, 1.0)[0], 1.0, "clipped");
+    }
+
+    #[test]
+    fn boost_above_100_and_master_clamp() {
+        let mut qs = HashMap::new();
+        qs.insert("a".to_string(), Queue { buf: vec![0.1; PRIME].into(), vol: 2.0, primed: false });
+        let out = mix(&mut qs, 1, false, 2.0);
+        assert!((out[0] - 0.4).abs() < 1e-6, "200 % × 200 % = 4×: {out:?}");
+        let mut v = Voice::new("off", false);
+        v.command(&json!({"master": 5.0}));
+        assert_eq!(v.mix.lock().unwrap().master, 2.0);
+        v.command(&json!({"master": 1.5, "volume": {"id": "x", "v": 9.0}}));
+        assert_eq!((v.mix.lock().unwrap().master, v.volumes["x"]), (1.5, 2.0));
     }
 
     #[test]
