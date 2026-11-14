@@ -638,8 +638,10 @@ fn main() {
             degrade_at = Instant::now() + Duration::from_millis(500);
             let est = bwe_override.or_else(|| peers.values().filter(|p| p.connected).filter_map(|p| p.bwe_kbps).min());
             let (kbps, fps) = priority.degrade(est, cap_kbps);
-            // ±10% dead band: every estimate wobbles, the encoder needs no rate change for each.
-            if (kbps as f64 - enc.bitrate as f64 / 1000.0).abs() > cap_kbps as f64 * 0.1 || (kbps == cap_kbps && enc.bitrate != cap_kbps * 1000) {
+            // ±10% dead band around the current rate (not the cap: at 800 kbps of a 8 Mbps cap that
+            // band hid a drop to 300): every estimate wobbles, the encoder needs no change for each.
+            let cur = enc.bitrate as f64 / 1000.0;
+            if (kbps as f64 - cur).abs() > cur * 0.1 || (kbps == cap_kbps && enc.bitrate != cap_kbps * 1000) {
                 let _ = enc.set_bitrate(kbps * 1000);
             }
             target_fps = fps;
