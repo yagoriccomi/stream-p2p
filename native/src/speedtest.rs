@@ -37,6 +37,7 @@ fn post(server: &str, size: u64, progress: &mut dyn FnMut(u64)) -> Result<(u64, 
         OFFLINE.to_string()
     })?;
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
     if tls {
         let name = host.split(':').next().unwrap_or_default();
         let s = native_tls::TlsConnector::new().map_err(|e| e.to_string()).and_then(|c| c.connect(name, tcp).map_err(|e| e.to_string())).map_err(|e| {
@@ -69,13 +70,32 @@ fn exchange(mut s: impl Read + Write, host: &str, size: u64, progress: &mut dyn 
     let _ = s.read_to_end(&mut reply); // Connection: close, so the reply ends at EOF
     let reply = String::from_utf8_lossy(&reply);
     let status: u16 = reply.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or(OFFLINE)?;
-    // ponytail: Node answers chunked; the body is one small JSON object, so take it from { to }
-    // instead of decoding chunks. A real HTTP client if the reply ever grows.
-    let body: Value = reply.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(&b[b.find('{')?..=b.rfind('}')?]).ok()).unwrap_or_default();
+    let body: Value = reply.split_once("\r\n\r\n").and_then(|(head, b)| {
+        let chunked = head.to_ascii_lowercase().contains("transfer-encoding: chunked");
+        serde_json::from_str(&if chunked { dechunk(b)? } else { b.to_string() }).ok()
+    }).unwrap_or_default();
     if status != 200 {
         return Err(body["reason"].as_str().unwrap_or("O servidor recusou o teste de upload.").to_string());
     }
-    Ok((body["bytes"].as_u64().unwrap_or(0), body["ms"].as_f64().unwrap_or(0.0)))
+    // No {bytes, ms} (HTML from a proxy, a cut reply) or ms 0: not a measurement, never "1000+ Mbps".
+    match (body["bytes"].as_u64(), body["ms"].as_f64()) {
+        (Some(b), Some(ms)) if b > 0 && ms > 0.0 => Ok((b, ms)),
+        _ => Err("O servidor não devolveu a medição. Meça de novo.".into()),
+    }
+}
+
+/// Body of a `Transfer-Encoding: chunked` reply; None if cut short.
+fn dechunk(mut b: &str) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        let (size, rest) = b.split_once("\r\n")?;
+        let n = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+        if n == 0 {
+            return Some(out);
+        }
+        out.push_str(rest.get(..n)?);
+        b = rest.get(n..)?.strip_prefix("\r\n")?;
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +142,17 @@ mod tests {
         let server = fake("429 Too Many Requests", r#"{"code":429,"reason":"Medição repetida rápido demais."}"#);
         assert_eq!(measure(&server, |_, _| {}).unwrap_err(), "Medição repetida rápido demais.");
         assert_eq!(measure("http://127.0.0.1:1", |_, _| {}).unwrap_err(), OFFLINE);
+    }
+
+    #[test]
+    fn unreadable_reply_is_an_error_not_1000_mbps() {
+        const NO: &str = "O servidor não devolveu a medição. Meça de novo.";
+        for body in ["<html>{oops}</html>", r#"{"bytes":1048576,"ms":0}"#, r#"{"ok":true}"#] {
+            assert_eq!(measure(&fake("200 OK", body), |_, _| {}).unwrap_err(), NO, "{body}");
+        }
+        // Several chunks, split mid-JSON.
+        assert_eq!(dechunk("5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n").as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(dechunk("9\r\n{\"a\""), None);
     }
 
     /// Against the real server: SP2P_SPEEDTEST=http://127.0.0.1:3000 cargo test speedtest
