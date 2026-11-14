@@ -825,9 +825,11 @@ fn placement_file() -> std::path::PathBuf {
 }
 
 fn parse_placement(s: &str) -> Option<(i32, i32, u32, u32, bool)> {
-    let v: Vec<i64> = s.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()?;
+    let v: Vec<&str> = s.split_whitespace().collect();
     let [x, y, w, h, m] = v[..] else { return None };
-    (w >= 200 && h >= 200).then_some((x as i32, y as i32, w as u32, h as u32, m == 1))
+    let (x, y, w, h, m) = (x.parse().ok()?, y.parse().ok()?, w.parse::<u32>().ok()?, h.parse::<u32>().ok()?, m.parse::<u8>().ok()?);
+    // A real window: at least 200 px, at most 16384 px (beyond any D3D11 surface / display).
+    ((200..=16384).contains(&w) && (200..=16384).contains(&h)).then_some((x, y, w, h, m == 1))
 }
 
 fn restore_placement(a: &App) {
@@ -1207,6 +1209,10 @@ mod tests {
         assert_eq!(parse_placement("0 0 10 10 0"), None, "too small to be a real window");
         assert_eq!(parse_placement("0 0 1000"), None);
         assert_eq!(parse_placement("a b c d e"), None);
+        assert_eq!(parse_placement("0 0 4294968296 900 0"), None, "u32 overflow must not wrap");
+        assert_eq!(parse_placement("0 0 20000 900 0"), None, "above 16384");
+        assert_eq!(parse_placement("0 0 -1000 900 0"), None);
+        assert_eq!(parse_placement("0 0 16384 16384 0"), Some((0, 0, 16384, 16384, false)));
     }
 
     #[test]
