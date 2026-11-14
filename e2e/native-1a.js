@@ -15,6 +15,9 @@
 // --relay-tcp (implies --relay): TURN over TCP only (~/go/bin/sp2p-turn-tcp.exe, from e2e/turn-tcp).
 // /ice.json lists UDP first on a port nothing answers, then TCP: the presenter must fall back to
 // TCP and log the "servidor de apoio" notice.
+// --relay-tls (implies --relay-tcp): same server plus a TLS listener (native/src/testdata/localhost.*,
+// self-signed, trusted only via SP2P_TEST_TURN_CA). SP2P_TURN_FAIL=udp,tcp makes the presenter use
+// turns:localhost; the viewer stays on TCP. fps >= 50 (TLS costs CPU), stats.relayed "tls".
 // --turn-down (implies --relay): SP2P_TURN_FAIL=all blocks UDP, TCP and TLS. The presenter must print
 // the "servidor de apoio" warning, a diagnostic without the credential, and recover on heal + retry.
 // --audio-denied: --audio system with SP2P_AUDIO_FAIL=1. Warning, video keeps flowing, and system
@@ -33,10 +36,13 @@ const { values: opt } = parseArgs({ options: {
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
   'measure-ms': { type: 'string', default: '10000' }, relay: { type: 'boolean', default: false },
-  renew: { type: 'boolean', default: false }, 'relay-tcp': { type: 'boolean', default: false },
+  renew: { type: 'boolean', default: false }, 'relay-tcp': { type: 'boolean', default: false }, 'relay-tls': { type: 'boolean', default: false },
   'turn-down': { type: 'boolean', default: false }, 'audio-denied': { type: 'boolean', default: false },
 } });
+if (opt['relay-tls']) opt['relay-tcp'] = true;
 if (opt['relay-tcp'] || opt['turn-down']) opt.relay = true;
+const TRANSPORT = opt['relay-tls'] ? 'tls' : 'tcp';
+const TLS_CERT = path.join('native', 'src', 'testdata', 'localhost'); // .crt is its own CA
 const TURN_BIN = process.env.NETSIM_TURN_BIN ?? path.join(homedir(), 'go', 'bin', opt['relay-tcp'] ? 'sp2p-turn-tcp.exe' : 'simple.exe');
 const TURN_PORT = 3478 + Math.floor(Math.random() * 400);
 if (opt.relay && !existsSync(TURN_BIN)) throw new Error(`TURN não encontrado em ${TURN_BIN}`);
@@ -124,12 +130,13 @@ const maxGap = (frames, from, to) => {
 };
 
 async function round(n) {
-  const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e'], { stdio: 'ignore', windowsHide: true }) : null;
-  const iceEnv = opt.relay ? { TURN_URLS: opt['relay-tcp'] || opt['turn-down'] ? `turn:127.0.0.1:${TURN_PORT}?transport=udp,turn:127.0.0.1:${TURN_PORT}?transport=tcp` : `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
+  const tlsArgs = opt['relay-tls'] ? ['-tls-port', String(TURN_PORT + 1), '-cert', `${TLS_CERT}.crt`, '-key', `${TLS_CERT}.key`] : [];
+  const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e', ...tlsArgs], { cwd: ROOT, stdio: 'ignore', windowsHide: true }) : null;
+  const iceEnv = opt.relay ? { TURN_URLS: opt['relay-tcp'] || opt['turn-down'] ? `turn:127.0.0.1:${TURN_PORT}?transport=udp,turn:127.0.0.1:${TURN_PORT}?transport=tcp${opt['relay-tls'] ? `,turns:localhost:${TURN_PORT + 1}` : ''}` : `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
   const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT, ...iceEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
   const args = ['--server', BASE, '--name', 'Nativo', '--audio', opt['audio-denied'] ? 'system' : 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth'])];
-  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}), ...(opt['turn-down'] ? { SP2P_TURN_FAIL: 'all' } : {}), ...(opt['audio-denied'] ? { SP2P_AUDIO_FAIL: '1' } : {}) };
+  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}), ...(opt['turn-down'] ? { SP2P_TURN_FAIL: 'all' } : {}), ...(opt['relay-tls'] ? { SP2P_TURN_FAIL: 'udp,tcp', SP2P_TEST_TURN_CA: path.join(ROOT, `${TLS_CERT}.crt`) } : {}), ...(opt['audio-denied'] ? { SP2P_AUDIO_FAIL: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
   nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
@@ -239,7 +246,7 @@ async function round(n) {
     };
     const fail = [];
     if (steady.resolution !== '1920x1080') fail.push(`resolução ${steady.resolution}`);
-    if (!opt.screen && steady.fps < 55) fail.push(`fps ${steady.fps}`);
+    if (!opt.screen && steady.fps < (opt['relay-tls'] ? 50 : 55)) fail.push(`fps ${steady.fps}`);
     if (typeof steady.latencyMs === 'object' && steady.latencyMs.median >= LIMITS.latencyMs) fail.push(`latência ${steady.latencyMs.median} ms`);
     if (steady.presenter.peakWorkingSetMB >= LIMITS.workingSetMB) fail.push(`RAM ${steady.presenter.peakWorkingSetMB} MB`);
     if (!(steady.audio.packetsPerS > 40)) fail.push(`áudio ${steady.audio.packetsPerS} pacotes/s`);
@@ -248,8 +255,8 @@ async function round(n) {
       result.renew = { moved, closed };
       if (moved < Math.floor(MEASURE_MS / 20_000) || closed < moved - 1) fail.push(`renovação: ${moved} trocas, ${closed} fechadas`);
     }
-    if (opt['relay-tcp'] && !log.join('').includes('servidor de apoio (TURN tcp)')) fail.push('sem aviso "servidor de apoio" via TURN TCP');
-    if (opt['relay-tcp'] && !ns.relayed?.includes('tcp')) fail.push(`stats.relayed ${JSON.stringify(ns.relayed)}`);
+    if (opt['relay-tcp'] && !log.join('').includes(`servidor de apoio (TURN ${TRANSPORT})`)) fail.push(`sem aviso "servidor de apoio" via TURN ${TRANSPORT}`);
+    if (opt['relay-tcp'] && !ns.relayed?.includes(TRANSPORT)) fail.push(`stats.relayed ${JSON.stringify(ns.relayed)}`);
     // Over TCP only the deliberate drop (queued > 250 ms, stats turn.stale, whole run) may lose packets.
     if (opt['relay-tcp'] && steady.lost > (ns.turn?.stale ?? 0)) fail.push(`${steady.lost} pacotes perdidos sobre TCP, só ${ns.turn?.stale} descartados de propósito`);
     if (opt['relay-tcp'] && firstFrameMs > 8000) fail.push(`primeiro quadro em ${firstFrameMs} ms (fallback para TCP demorou)`);
