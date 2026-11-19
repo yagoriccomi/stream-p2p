@@ -476,6 +476,8 @@ wss.on('connection', (ws) => {
   const id = randomUUID();
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
+  // Sem listener, erro de protocolo (ex.: mensagem > maxPayload) derruba o processo.
+  ws.on('error', () => ws.terminate());
   clients.set(id, {
     ws, code: null,
     actions: { tokens: RATE_PER_SEC, at: Date.now() },
