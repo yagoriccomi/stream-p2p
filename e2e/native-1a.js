@@ -14,6 +14,9 @@
 // with SP2P_RELAY_ONLY=1 and the viewer with iceTransportPolicy 'relay': every byte crosses the TURN.
 // --renew (with --relay): /ice.json reloaded every 20 s (SP2P_ICE_RELOAD_S); each reload must move
 // the viewer to the new allocation and close the old one, with no freeze in the steady phase.
+// --relay-tcp (implies --relay): TURN over TCP only (~/go/bin/sp2p-turn-tcp.exe, from e2e/turn-tcp).
+// /ice.json lists UDP first on a port nothing answers, then TCP: the presenter must fall back to
+// TCP and log the "servidor de apoio" notice.
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -28,9 +31,10 @@ const { values: opt } = parseArgs({ options: {
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
   'measure-ms': { type: 'string' }, codec: { type: 'string' }, relay: { type: 'boolean', default: false },
-  renew: { type: 'boolean', default: false },
+  renew: { type: 'boolean', default: false }, 'relay-tcp': { type: 'boolean', default: false },
 } });
-const TURN_BIN = process.env.NETSIM_TURN_BIN ?? path.join(homedir(), 'go', 'bin', 'simple.exe');
+if (opt['relay-tcp']) opt.relay = true;
+const TURN_BIN = process.env.NETSIM_TURN_BIN ?? path.join(homedir(), 'go', 'bin', opt['relay-tcp'] ? 'sp2p-turn-tcp.exe' : 'simple.exe');
 const TURN_PORT = 3478 + Math.floor(Math.random() * 400);
 if (opt.relay && !existsSync(TURN_BIN)) throw new Error(`TURN não encontrado em ${TURN_BIN}`);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
@@ -117,7 +121,7 @@ const maxGap = (frames, from, to) => {
 
 async function round(n) {
   const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e'], { stdio: 'ignore', windowsHide: true }) : null;
-  const iceEnv = opt.relay ? { TURN_URLS: `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
+  const iceEnv = opt.relay ? { TURN_URLS: opt['relay-tcp'] ? `turn:127.0.0.1:${TURN_PORT}?transport=udp,turn:127.0.0.1:${TURN_PORT}?transport=tcp` : `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
   const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT, ...iceEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   let serverErr = '';
   server.stderr.on('data', (d) => { serverErr += d; });
@@ -232,6 +236,11 @@ async function round(n) {
       result.renew = { moved, closed };
       if (moved < Math.floor(MEASURE_MS / 20_000) || closed < moved - 1) fail.push(`renovação: ${moved} trocas, ${closed} fechadas`);
     }
+    if (opt['relay-tcp'] && !log.join('').includes('servidor de apoio (TURN tcp)')) fail.push('sem aviso "servidor de apoio" via TURN TCP');
+    if (opt['relay-tcp'] && !ns.relayed?.includes('tcp')) fail.push(`stats.relayed ${JSON.stringify(ns.relayed)}`);
+    // Over TCP only the deliberate drop (queued > 250 ms, stats turn.stale, whole run) may lose packets.
+    if (opt['relay-tcp'] && steady.lost > (ns.turn?.stale ?? 0)) fail.push(`${steady.lost} pacotes perdidos sobre TCP, só ${ns.turn?.stale} descartados de propósito`);
+    if (opt['relay-tcp'] && firstFrameMs > 8000) fail.push(`primeiro quadro em ${firstFrameMs} ms (fallback para TCP demorou)`);
     // A still monitor only sends a repeat every 100 ms (capture.rs REPEAT): gaps say nothing there.
     if (!opt.screen && (steady.freezes > 0 || steady.maxFrameGap.maxGapMs > LIMITS.steadyGapMs)) fail.push(`regime: ${steady.freezes} congelamentos, maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
     if (!opt.screen) for (const l of live) if (l.viewer.maxGapMs > LIMITS.freezeMs) fail.push(`bitrate ${l.kbps}: congelou ${l.viewer.maxGapMs} ms`);
