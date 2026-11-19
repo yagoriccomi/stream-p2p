@@ -11,6 +11,8 @@
 // to software MFT); each time the video must resume in <= 2 s and the window gets the warning line.
 // --no-hw (slice 8c): SP2P_NO_HW_ENCODER=1 hides the GPU MFTs; checks the software MFT, the window
 // warning and video in the viewer; CPU and RAM of the presenter go to the result as always.
+// --refuse (slice 8d): the viewer's first answer rejects the video m-line (port 0), as Firefox does
+// with main/4d001f [r19]; use with --profile 4d001f. Checks the log line and the renegotiation in 42e01f.
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
@@ -44,6 +46,7 @@ const { values: opt } = parseArgs({ options: {
   'measure-ms': { type: 'string' }, codec: { type: 'string' }, fallback: { type: 'boolean', default: false }, relay: { type: 'boolean', default: false },
   renew: { type: 'boolean', default: false }, 'relay-tcp': { type: 'boolean', default: false }, 'relay-tls': { type: 'boolean', default: false },
   'turn-down': { type: 'boolean', default: false }, 'audio-denied': { type: 'boolean', default: false },
+  refuse: { type: 'boolean', default: false },
 } });
 if (opt['relay-tls']) opt['relay-tcp'] = true;
 if (opt['relay-tcp'] || opt['turn-down']) opt.relay = true;
@@ -185,6 +188,19 @@ async function round(n) {
     await page.setViewport({ width: 1280, height: 800 });
     await page.evaluateOnNewDocument(PAGE_HOOKS);
     if (opt.relay) await page.evaluateOnNewDocument(() => { const N = window.RTCPeerConnection; window.RTCPeerConnection = class extends N { constructor(cfg = {}, ...r) { super({ ...cfg, iceTransportPolicy: 'relay' }, ...r); } }; });
+    if (opt.refuse) await page.evaluateOnNewDocument(() => {
+      const send = WebSocket.prototype.send;
+      let done = false;
+      WebSocket.prototype.send = function (m) {
+        const v = JSON.parse(m);
+        if (!done && v.type === 'signal' && v.data?.sdp?.type === 'answer') {
+          done = true;
+          v.data.sdp = { type: 'answer', sdp: v.data.sdp.sdp.replace(/^m=video \d+/m, 'm=video 0') };
+          m = JSON.stringify(v);
+        }
+        return send.call(this, m);
+      };
+    });
     const browserVersion = await browser.version();
     const t0 = Date.now();
     await page.goto(`${invite}&name=Espectador&auto=1`, opt['turn-down'] ? { waitUntil: 'domcontentloaded' } : {}); // load waits on the blocked TURN
@@ -318,6 +334,11 @@ async function round(n) {
     for (const f of fallback) if (f.viewer.maxGapMs > 2000) fail.push(`recriação (${f.codec}${f.software ? ' software' : ''}): vídeo parado ${f.viewer.maxGapMs} ms`);
     if (opt.fallback && !(ns.software && ns.codec === 'H.264')) fail.push(`falhas repetidas sem plano B (${ns.codec}${ns.software ? ' software' : ''})`);
     if (opt.fallback && !warnings.some((w) => /falhou de novo/.test(w))) fail.push(`sem aviso de plano B (${warnings.join(' | ')})`);
+    // Catalog §2.9 "formato sem suporte": the window shows the same notice the stats carry.
+    if (opt.codec && !opt.fallback && ns.notice && !warnings.includes(ns.notice)) fail.push(`sem aviso na janela (${ns.notice})`);
+    if (opt.refuse && !ns.live.some((e) => e.event === 'fallback' && e.to === '42e01f')) fail.push('recusa sem renegociar em 42e01f');
+    if (opt.refuse && !/formato recusado [^]*usando H\.264 42e01f/.test(log.join('\n'))) fail.push('sem "formato recusado" no log');
+    if (opt.refuse && ns.profile !== '42e01f') fail.push(`perfil ${ns.profile}`);
     if (opt['no-hw'] && !ns.software) fail.push('sem GPU não caiu para o MFT de software');
     if (opt['no-hw'] && !warnings.some((w) => w.startsWith('Sua placa de vídeo não codifica vídeo.'))) fail.push(`sem aviso de GPU (${warnings.join(' | ')})`);
     result.failures = fail;
