@@ -1,6 +1,6 @@
 // E2E slice 6b (chat e moderação): the native app (headless child, the same stdin/stdout the window
 // uses: room.rs) owns the session; a headless web peer joins. Both sides must see the result of:
-// chat both ways, rename both ways, passar a vez, and the host's mute / remove / ban.
+// chat both ways, rename both ways, pausar, pedir a vez (15b), passar a vez, and the host's mute / remove / ban.
 //
 //   node e2e/native-6b-chat.js
 // Results: e2e/bench/results/s6b-chat.json. Exit 1 when a step fails.
@@ -113,10 +113,43 @@ try {
     await page.keyboard.press('Enter');
     await until('nativo vê o apelido novo', () => member('Navegador'));
   });
+  // Slice 15b: pausar e pedir a vez, the same server messages as the web.
+  const hidden = (sel) => page.$eval(sel, (e) => e.hidden).catch(() => true);
+  await step('pausar e retomar', async () => {
+    cmd({ cmd: 'pause', paused: true });
+    await until('nativo vê pausado', () => ev.session.presenterState?.paused === true);
+    await until('web mostra "pausou"', async () => !(await hidden('#ov-paused')) && (await text('#ov-paused-text')).includes('pausou'));
+    cmd({ cmd: 'pause', paused: false });
+    await until('web sem o aviso', () => hidden('#ov-paused'));
+  });
+  await step('web pede a vez, nativo recusa', async () => {
+    await until('botão "Pedir a vez"', async () => (await text('#f-stream')).includes('Pedir a vez'));
+    await page.click('#f-stream');
+    await until('nativo vê o pedido', () => ev.session.queue.includes(member('Navegador').id));
+    cmd({ cmd: 'declineRequest', id: member('Navegador').id });
+    await until('fila vazia', () => !ev.session.queue.length);
+    await until('web avisada', async () => (await text('#toasts')).includes('recusou o pedido'));
+  });
   await step('passar a vez', async () => {
     cmd({ cmd: 'passTurn', id: member('Navegador').id });
     await until('nativo vê a vez reservada', () => ev.session.grant?.id === member('Navegador').id && ev.session.presenterId === null);
     await until('web recebe "Sua vez"', async () => (await text('#toasts')).includes('Sua vez de transmitir'));
+  });
+  await step('nativo pede a vez e cancela', async () => {
+    cmd({ cmd: 'requestTurn' });
+    await until('nativo na fila', () => ev.session.queue.includes(ev.me));
+    cmd({ cmd: 'cancelRequest' });
+    await until('fila vazia', () => !ev.session.queue.length);
+  });
+  // What ui::toggle_mic (the tray's "Silenciar mic") sends to the child.
+  await step('silenciar mic (bandeja)', async () => {
+    const mine = () => ev.session.members.find((m) => m.id === ev.me);
+    cmd({ cmd: 'voice', mic: true });
+    await until('mic do nativo ligado', () => mine()?.mic === true);
+    cmd({ cmd: 'voice', mic: false });
+    await until('nativo vê o mic desligado', () => mine()?.mic === false);
+    const row = () => page.$$eval('#people li, #people .person', (l) => l.map((e) => e.textContent).find((t) => t.includes('Janela')) ?? '').catch(() => '');
+    await until('web vê "microfone desligado"', async () => (await row()).includes('microfone desligado'));
   });
   await step('silenciar para todos', async () => {
     if (!member('Navegador').mic) await page.click('#f-mic');

@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -167,6 +167,12 @@ slint::slint! {
         callback voice-changed();
         in-out property <string> watch-code;
         callback watch();
+        // Mixer (web dlg-audio): "Voz da sessão" 0..2 (50 on the slider = 100 %, up to 200 % boost),
+        // its mute, and the output device ("Padrão do sistema" first).
+        in-out property <float> voice-level: 1;
+        in-out property <bool> voice-muted;
+        in property <[string]> outputs: ["Padrão do sistema"];
+        in-out property <int> output-index;
         // Session (slice 6b): people with volume/actions, chat and rename, through the child's stdin.
         in property <[Person]> people;
         in property <[string]> chat;
@@ -175,7 +181,15 @@ slint::slint! {
         callback volume(string, float);
         callback send-chat();
         callback rename();
-        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban", target id
+        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "declineRequest", target id;
+                                      // "requestTurn" | "cancelRequest" | "startStream" | "pause", ""
+        // Turn (slice 15b, room::turn): footer button, presenter's pause, request banner.
+        in property <string> turn-label;
+        in property <string> turn-action;
+        in property <bool> presenting;
+        in property <bool> paused;
+        in property <string> req-text;
+        in property <string> req-id;
         in property <bool> show-apps;
         in property <[AudioApp]> apps;
         callback app-toggled(string, bool);
@@ -366,6 +380,61 @@ slint::slint! {
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
+                // web .request: violet-soft with a violet-border edge
+                if root.req-text != "": Rectangle {
+                    background: #22103d;
+                    border-width: 1px;
+                    border-color: #9a3dff;
+                    border-radius: 12px;
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text { text: root.req-text; color: #f2f2f4; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; accessible-role: text; }
+                        PrimaryButton { min-width: 120px; text: "Passar a vez"; clicked => { root.act("passTurn", root.req-id); } }
+                        Button { text: "Agora não"; clicked => { root.act("declineRequest", root.req-id); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    if root.turn-label != "": Button { text: root.turn-label; clicked => { root.act(root.turn-action, ""); } }
+                    if root.presenting: Button {
+                        text: root.paused ? "Retomar" : "Pausar";
+                        accessible-label: root.paused ? "Retomar" : "Pausar";
+                        accessible-checkable: true;
+                        accessible-checked: root.paused;
+                        clicked => { root.act("pause", ""); }
+                    }
+                }
+                Text { text: "Mixer"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Voz da sessão"; color: #a1a1aa; vertical-alignment: center; width: 110px; }
+                    Slider {
+                        minimum: 0; maximum: 100; value: root.voice-level * 50; // web LISTEN_SCALE: 50 = 100 %
+                        accessible-label: "Volume da voz";
+                        changed(v) => { root.voice-level = v / 50; root.voice-changed(); }
+                    }
+                    Text { text: round(root.voice-level * 50); color: #f2f2f4; vertical-alignment: center; width: 28px; accessible-role: none; }
+                    Button {
+                        text: root.voice-muted ? "Ouvir voz" : "Silenciar voz";
+                        accessible-label: "Silenciar voz";
+                        accessible-checkable: true;
+                        accessible-checked: root.voice-muted;
+                        checkable: true;
+                        checked <=> root.voice-muted;
+                        clicked => { root.voice-changed(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Saída"; color: #a1a1aa; vertical-alignment: center; width: 110px; }
+                    ComboBox {
+                        model: root.outputs;
+                        current-index <=> root.output-index;
+                        accessible-label: "Saída";
+                        selected => { root.voice-changed(); }
+                    }
+                }
                 Text { text: "Na sessão"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
                 HorizontalLayout {
                     spacing: 8px;
@@ -886,7 +955,54 @@ thread_local! {
 
 /// Voice state of the window to the presenter child (stdin `{"cmd":"voice",..}`, main.rs).
 fn voice_cmd(c: &mut Child, a: &App) {
-    cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down()}));
+    let master = if a.get_voice_muted() { 0.0 } else { a.get_voice_level() };
+    let i = a.get_output_index(); // 0 = "Padrão do sistema"
+    let out = if i > 0 { OUTS.with(|o| o.borrow().get(i as usize - 1).cloned()).unwrap_or_default() } else { String::new() };
+    cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down(), "master": master, "out": out}));
+}
+
+/// "Silenciar mic" of the tray: same as the M key / mic button, so the child gets `{"cmd":"voice","mic"}`
+/// and the server `{"type":"mic"}`. ponytail: the tray is slice 9 (shell.rs, not in this base); on
+/// merge, its `Remote::Mute` arm calls this instead of the "ainda não tem voz" log line.
+#[allow(dead_code)]
+pub fn toggle_mic(a: &App) {
+    a.set_mic_on(!a.get_mic_on());
+    a.invoke_voice_changed();
+}
+
+/// Window state (slice 15b): "x y w h maximized" in physical pixels, in the Tauri app's folder
+/// (slice 9 keeps server.txt there too). ponytail: one window, one line; add keys when there are more.
+fn placement_file() -> std::path::PathBuf {
+    std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("app.streamp2p.desktop").join("native-window.txt")
+}
+
+fn parse_placement(s: &str) -> Option<(i32, i32, u32, u32, bool)> {
+    let v: Vec<&str> = s.split_whitespace().collect();
+    let [x, y, w, h, m] = v[..] else { return None };
+    let (x, y, w, h, m) = (x.parse().ok()?, y.parse().ok()?, w.parse::<u32>().ok()?, h.parse::<u32>().ok()?, m.parse::<u8>().ok()?);
+    // A real window: at least 200 px, at most 16384 px (beyond any D3D11 surface / display).
+    ((200..=16384).contains(&w) && (200..=16384).contains(&h)).then_some((x, y, w, h, m == 1))
+}
+
+fn restore_placement(a: &App) {
+    let Some((x, y, w, h, max)) = std::fs::read_to_string(placement_file()).ok().as_deref().and_then(parse_placement) else { return };
+    // A monitor that is gone would open the window off screen: keep Windows' default then.
+    let on_screen = unsafe { !MonitorFromPoint(windows::Win32::Foundation::POINT { x: x + 40, y: y + 20 }, MONITOR_DEFAULTTONULL).is_invalid() };
+    if on_screen {
+        a.window().set_position(slint::PhysicalPosition::new(x, y));
+    }
+    a.window().set_size(slint::PhysicalSize::new(w, h));
+    a.window().set_maximized(max);
+}
+
+fn save_placement(a: &App) {
+    let win = a.window();
+    if win.is_minimized() {
+        return; // -32000: nothing worth restoring
+    }
+    let (p, z) = (win.position(), win.size());
+    let path = placement_file();
+    let _ = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&path, format!("{} {} {} {} {}", p.x, p.y, z.width, z.height, win.is_maximized() as u8)));
 }
 
 /// One stdin line to the presenter child (main.rs reads JSON commands).
@@ -902,6 +1018,8 @@ thread_local! {
     static CHAT: std::rc::Rc<slint::VecModel<slint::SharedString>> = Default::default();
     static VOLS: std::cell::RefCell<std::collections::HashMap<String, f32>> = Default::default();
     static SESSION: std::cell::RefCell<(serde_json::Value, String)> = Default::default();
+    /// Output device ids, in the order of the "Saída" list after "Padrão do sistema".
+    static OUTS: std::cell::RefCell<Vec<String>> = Default::default();
 }
 
 fn render_people(a: &App) {
@@ -912,11 +1030,27 @@ fn render_people(a: &App) {
     a.set_people(std::rc::Rc::new(slint::VecModel::from(rows)).into());
 }
 
+/// ponytail: redrawn per session snapshot only; an expired grant shows "Transmitir agora" until the next one.
+fn render_turn(a: &App) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let t = SESSION.with(|s| {
+        let (s, me) = &*s.borrow();
+        crate::room::turn(s, me, now)
+    });
+    a.set_turn_label(t.label.into());
+    a.set_turn_action(t.action.into());
+    a.set_presenting(t.presenting);
+    a.set_paused(t.paused);
+    a.set_req_text(t.banner.into());
+    a.set_req_id(t.next.into());
+}
+
 /// A server message the child forwarded (`Evento: {..}`, room.rs).
 fn on_event(a: &App, m: serde_json::Value) {
     match m["type"].as_str().unwrap_or_default() {
         "session" => {
             SESSION.with(|s| *s.borrow_mut() = (m["session"].clone(), m["me"].as_str().unwrap_or_default().into()));
+            render_turn(a);
             return render_people(a);
         }
         "chat" => {
@@ -1072,10 +1206,25 @@ pub fn run(args: &Args) {
         _ => 0,
     };
     let app = App::new().unwrap();
+    restore_placement(&app);
+    {
+        let weak = app.as_weak();
+        app.window().on_close_requested(move || {
+            if let Some(a) = weak.upgrade() {
+                save_placement(&a);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     let names: Vec<slint::SharedString> = list.iter().map(|(_, n)| n.into()).collect();
     app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
     app.set_source_index(first as i32);
     app.set_name(args.name.clone().into());
+    // ponytail: the output list is read once at start; a device plugged in later needs a restart.
+    let outs = crate::voice::outputs();
+    let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
+    app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
+    OUTS.with(|o| *o.borrow_mut() = outs.into_iter().map(|(id, _)| id).collect());
 
     let renders = Arc::new(AtomicU64::new(0));
     {
@@ -1293,7 +1442,9 @@ pub fn run(args: &Args) {
         app.on_act(move |action, id| {
             if let Some(c) = child.borrow_mut().as_mut() {
                 let v = match action.as_str() {
-                    "passTurn" => json!({"cmd": "passTurn", "id": id.as_str()}),
+                    "passTurn" | "declineRequest" => json!({"cmd": action.as_str(), "id": id.as_str()}),
+                    "requestTurn" | "cancelRequest" | "startStream" => json!({"cmd": action.as_str()}),
+                    "pause" => json!({"cmd": "pause"}), // the child flips its own state
                     a => json!({"cmd": "mod", "action": a, "id": id.as_str()}),
                 };
                 cmd(c, v);
@@ -1405,6 +1556,20 @@ mod tests {
     fn live_source_command() {
         assert_eq!(Src::Monitor(1).cmd().to_string(), r#"{"cmd":"source","monitor":1}"#);
         assert_eq!(Src::Window(42).cmd().to_string(), r#"{"cmd":"source","window":42}"#);
+    }
+
+    #[test]
+    fn placement_parse() {
+        assert_eq!(parse_placement("-10 20 1440 900 1"), Some((-10, 20, 1440, 900, true)));
+        assert_eq!(parse_placement("0 0 1000 820 0
+"), Some((0, 0, 1000, 820, false)));
+        assert_eq!(parse_placement("0 0 10 10 0"), None, "too small to be a real window");
+        assert_eq!(parse_placement("0 0 1000"), None);
+        assert_eq!(parse_placement("a b c d e"), None);
+        assert_eq!(parse_placement("0 0 4294968296 900 0"), None, "u32 overflow must not wrap");
+        assert_eq!(parse_placement("0 0 20000 900 0"), None, "above 16384");
+        assert_eq!(parse_placement("0 0 -1000 900 0"), None);
+        assert_eq!(parse_placement("0 0 16384 16384 0"), Some((0, 0, 16384, 16384, false)));
     }
 
     #[test]
