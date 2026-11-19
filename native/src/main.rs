@@ -6,6 +6,7 @@
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //! stderr: the log (catalog §2.9 plan-B messages included).
+//!   {"cmd":"chat"|"rename"|"passTurn"|"mod",..} and `Evento: <json>` lines on stdout (slice 6b, room.rs)
 //!   {"cmd":"voice","mic"?,"ptt"?,"pttDown"?,"deaf"?,"volume"?:{"id","v"}} (slice 6, voice.rs)
 //! --voice mic|tone|off: the session voice mesh (default mic); --voice-aec off: Raw mic, no AEC/NS.
 //! --ui (slice 1b): the "Transmitir" window (picker + preview); the button runs this same exe
@@ -16,6 +17,7 @@ mod decode;
 mod encode;
 mod msvc_shim;
 mod net;
+mod room;
 mod sysaudio;
 mod ui;
 mod turn;
@@ -321,6 +323,10 @@ fn main() {
             if std::env::var("SP2P_DEBUG").is_ok() {
                 eprintln!("ws <- {m}");
             }
+            if let Some(e) = room::event(&m, &me) {
+                println!("{e}"); // slice 6b: the window's chat/people/status (room.rs)
+                let _ = std::io::stdout().flush();
+            }
             match m["type"].as_str().unwrap_or_default() {
                 "_open" => eprintln!("servidor: conectado"),
                 "_closed" => {
@@ -450,6 +456,11 @@ fn main() {
                     live.push(json!({"cmd": "bitrate", "kbps": kbps, "ok": r.is_ok(), "error": r.err(), "applyMs": t0.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
                 }
                 "fault" => inject += v["n"].as_u64().unwrap_or(1) as u32,
+                "chat" | "rename" | "passTurn" | "mod" => {
+                    if let Some(w) = room::to_ws(&v) {
+                        signaling.send(w);
+                    }
+                }
                 "voice" => {
                     let was = vc.mic;
                     vc.command(&v);

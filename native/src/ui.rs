@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use slint::wgpu_30::wgpu;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use windows::core::{Interface, BOOL, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
@@ -66,7 +66,11 @@ impl Render {
 }
 
 slint::slint! {
-    import { ComboBox, LineEdit, Palette } from "std-widgets.slint";
+    import { Button, ComboBox, LineEdit, ListView, Palette, Slider } from "std-widgets.slint";
+
+    // Slice 6b: one row of the people panel (web .person: name, role, volume only for me, actions).
+    export struct Person { id: string, name: string, you: bool, mic: bool, role: string, live: bool, vol: float,
+        can-mute: bool, can-pass: bool, can-kick: bool, can-ban: bool }
 
     component PrimaryButton inherits Rectangle {
         in property <string> text;
@@ -93,7 +97,7 @@ slint::slint! {
     export component App inherits Window {
         title: "Stream P2P · Transmitir";
         background: #0a0a0b;
-        min-width: 1000px;
+        min-width: root.live ? 1440px : 1000px;
         min-height: 820px;
         in property <image> video;
         in property <bool> has-video;
@@ -114,6 +118,15 @@ slint::slint! {
         callback voice-changed();
         in-out property <string> watch-code;
         callback watch();
+        // Session (slice 6b): people with volume/actions, chat and rename, through the child's stdin.
+        in property <[Person]> people;
+        in property <[string]> chat;
+        in-out property <string> draft;
+        in-out property <string> new-name;
+        callback volume(string, float);
+        callback send-chat();
+        callback rename();
+        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban", target id
         out property <length> preview-x: preview.absolute-position.x;
         out property <length> preview-y: preview.absolute-position.y;
         init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
@@ -133,6 +146,8 @@ slint::slint! {
         // Push-to-talk only while the window has focus: switching away releases V (no stuck mic).
         focus-lost => { if (root.ptt-down) { root.ptt-down = false; root.voice-changed(); } }
         VerticalLayout {
+            x: 0;
+            width: root.live ? 1000px : parent.width; // the side panel (6b) takes the rest while live
             padding: 20px;
             spacing: 14px;
             alignment: start;
@@ -233,6 +248,57 @@ slint::slint! {
             }
             }
             Text { text: root.status; color: #a1a1aa; wrap: word-wrap; accessible-role: text; }
+        }
+        // Side panel (web .side): people, then chat. Only while live: the session exists then.
+        if root.live: Rectangle {
+            x: 1000px;
+            width: parent.width - 1000px;
+            background: #0a0a0b;
+            border-width: 1px;
+            border-color: #2a2a30;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text { text: "Na sessão"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit { text <=> root.new-name; placeholder-text: "Novo apelido"; accessible-label: "Meu apelido"; accepted => { root.rename(); } }
+                    Button { text: "Trocar apelido"; clicked => { root.rename(); } }
+                }
+                ListView {
+                    height: 340px;
+                    for p in root.people: VerticalLayout {
+                        padding: 4px;
+                        spacing: 2px;
+                        Text {
+                            text: p.name + (p.you ? " (você)" : "") + (p.role != "" ? " · " + p.role : "") + (p.live ? " · ao vivo" : "") + (p.mic ? "" : " · mic desligado");
+                            color: #f2f2f4; font-weight: 600; accessible-role: text;
+                        }
+                        if !p.you: Slider {
+                            minimum: 0; maximum: 100; value: p.vol * 50; // web LISTEN_SCALE: 50 = 100 %
+                            accessible-label: "Volume de " + p.name + " só para mim";
+                            changed(v) => { root.volume(p.id, v / 50); }
+                        }
+                        if p.can-pass || p.can-mute || p.can-kick || p.can-ban: HorizontalLayout {
+                            spacing: 6px;
+                            if p.can-pass: Button { text: "Passar a vez"; accessible-label: "Passar a vez para " + p.name; clicked => { root.act("passTurn", p.id); } }
+                            if p.can-mute: Button { text: "Silenciar"; accessible-label: "Silenciar " + p.name + " para todos"; clicked => { root.act("muteForAll", p.id); } }
+                            if p.can-kick: Button { text: "Remover"; accessible-label: "Remover " + p.name + " da sessão"; clicked => { root.act("kick", p.id); } }
+                            if p.can-ban: Button { text: "Bloquear"; accessible-label: "Bloquear " + p.name + " nesta sessão"; clicked => { root.act("ban", p.id); } }
+                        }
+                    }
+                }
+                Text { text: "Chat"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
+                ListView {
+                    vertical-stretch: 1;
+                    for line in root.chat: Text { text: line; color: #d4d4d8; wrap: word-wrap; accessible-role: text; accessible-label: line; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit { text <=> root.draft; placeholder-text: "Mensagem"; accessible-label: "Mensagem"; accepted => { root.send-chat(); } }
+                    Button { text: "Enviar"; clicked => { root.send-chat(); } }
+                }
+            }
         }
         }
     }
@@ -678,10 +744,58 @@ thread_local! {
 
 /// Voice state of the window to the presenter child (stdin `{"cmd":"voice",..}`, main.rs).
 fn voice_cmd(c: &mut Child, a: &App) {
+    cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down()}));
+}
+
+/// One stdin line to the presenter child (main.rs reads JSON commands).
+fn cmd(c: &mut Child, v: serde_json::Value) {
     use std::io::Write;
-    let v = json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down()});
     if let Some(i) = c.stdin.as_mut() {
         let _ = writeln!(i, "{v}");
+    }
+}
+
+thread_local! {
+    /// Slice 6b: chat log, volumes the user set (id → 0..2), last session snapshot + my id.
+    static CHAT: std::rc::Rc<slint::VecModel<slint::SharedString>> = Default::default();
+    static VOLS: std::cell::RefCell<std::collections::HashMap<String, f32>> = Default::default();
+    static SESSION: std::cell::RefCell<(serde_json::Value, String)> = Default::default();
+}
+
+fn render_people(a: &App) {
+    let rows = SESSION.with(|s| {
+        let (s, me) = &*s.borrow();
+        VOLS.with(|v| crate::room::people(s, me, |id| v.borrow().get(id).copied().unwrap_or(1.0)))
+    });
+    a.set_people(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+}
+
+/// A server message the child forwarded (`Evento: {..}`, room.rs).
+fn on_event(a: &App, m: serde_json::Value) {
+    match m["type"].as_str().unwrap_or_default() {
+        "session" => {
+            SESSION.with(|s| *s.borrow_mut() = (m["session"].clone(), m["me"].as_str().unwrap_or_default().into()));
+            return render_people(a);
+        }
+        "chat" => {
+            CHAT.with(|c| {
+                c.push(crate::room::chat_line(&m).into());
+                if c.row_count() > 300 {
+                    c.remove(0); // web keeps the last 300 too
+                }
+            });
+            return;
+        }
+        "forceMute" => a.set_mic_on(false), // the child already turned the mic off
+        "ended" => {
+            a.set_live(false);
+            a.set_starting(false);
+            a.set_invite("".into());
+        }
+        _ => {}
+    }
+    if let Some(t) = crate::room::status(&m) {
+        a.set_status(t.into());
     }
 }
 
@@ -702,6 +816,8 @@ fn start(server: &str, audio: &str, name: &str, src: Src, app: slint::Weak<App>)
                     a.set_live(true);
                     a.set_status("Ao vivo. Mande o convite para quem vai assistir.".into());
                 });
+            } else if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
+                let _ = app.upgrade_in_event_loop(move |a| on_event(&a, m));
             }
         }
         let _ = app.upgrade_in_event_loop(|a| {
@@ -856,6 +972,49 @@ pub fn run(args: &Args) {
         });
     }
 
+    app.set_chat(CHAT.with(|c| c.clone()).into());
+    {
+        let child = child.clone();
+        app.on_volume(move |id, v| {
+            VOLS.with(|m| m.borrow_mut().insert(id.to_string(), v));
+            if let Some(c) = child.borrow_mut().as_mut() {
+                cmd(c, json!({"cmd": "voice", "volume": {"id": id.as_str(), "v": v}}));
+            }
+        });
+    }
+    {
+        let (child, weak) = (child.clone(), app.as_weak());
+        app.on_send_chat(move || {
+            let (mut c, Some(a)) = (child.borrow_mut(), weak.upgrade()) else { return };
+            if let (Some(c), false) = (c.as_mut(), a.get_draft().trim().is_empty()) {
+                cmd(c, json!({"cmd": "chat", "text": a.get_draft().as_str()}));
+                a.set_draft("".into());
+            }
+        });
+    }
+    {
+        let (child, weak) = (child.clone(), app.as_weak());
+        app.on_rename(move || {
+            let (mut c, Some(a)) = (child.borrow_mut(), weak.upgrade()) else { return };
+            if let Some(c) = c.as_mut() {
+                cmd(c, json!({"cmd": "rename", "name": a.get_new_name().as_str()}));
+                a.set_new_name("".into());
+            }
+        });
+    }
+    {
+        let child = child.clone();
+        // ponytail: no confirm() before Remover/Bloquear like the web; the buttons are explicit.
+        app.on_act(move |action, id| {
+            if let Some(c) = child.borrow_mut().as_mut() {
+                let v = match action.as_str() {
+                    "passTurn" => json!({"cmd": "passTurn", "id": id.as_str()}),
+                    a => json!({"cmd": "mod", "action": a, "id": id.as_str()}),
+                };
+                cmd(c, v);
+            }
+        });
+    }
     // swapchain: child HWND over the preview area, moved with the layout
     let mut timers = vec![];
     if mode == Render::Swapchain {
