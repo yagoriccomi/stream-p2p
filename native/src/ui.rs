@@ -185,7 +185,7 @@ slint::slint! {
         callback volume(string, float);
         callback send-chat();
         callback rename();
-        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "declineRequest", target id;
+        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "promote" | "demote" | "transferOwner" | "declineRequest", target id;
                                       // "requestTurn" | "cancelRequest" | "startStream" | "pause", ""
         // Turn (slice 15b, room::turn): footer button, presenter's pause, request banner.
         in property <string> turn-label;
@@ -486,6 +486,9 @@ slint::slint! {
                             if p.can-mute: Button { text: "Silenciar"; accessible-label: "Silenciar " + p.name + " para todos"; clicked => { root.act("muteForAll", p.id); } }
                             if p.can-kick: Button { text: root.armed == "kick" + p.id ? "Confirmar remoção" : "Remover"; accessible-label: "Remover " + p.name + " da sessão"; clicked => { if root.armed == "kick" + p.id { root.armed = ""; root.act("kick", p.id); } else { root.armed = "kick" + p.id; } } }
                             if p.can-ban: Button { text: root.armed == "ban" + p.id ? "Confirmar bloqueio" : "Bloquear"; accessible-label: "Bloquear " + p.name + " nesta sessão"; clicked => { if root.armed == "ban" + p.id { root.armed = ""; root.act("ban", p.id); } else { root.armed = "ban" + p.id; } } }
+                            if p.can-ban && p.role == "": Button { text: "Tornar moderador(a)"; accessible-label: "Tornar " + p.name + " moderador(a)"; clicked => { root.act("promote", p.id); } }
+                            if p.can-ban && p.role == "moderador(a)": Button { text: "Tirar moderação"; accessible-label: "Tirar moderação de " + p.name; clicked => { root.act("demote", p.id); } }
+                            if p.can-ban: Button { text: root.armed == "own" + p.id ? "Confirmar passar a dona" : "Passar a dona"; accessible-label: "Passar a posse da sessão para " + p.name; clicked => { if root.armed == "own" + p.id { root.armed = ""; root.act("transferOwner", p.id); } else { root.armed = "own" + p.id; } } }
                         }
                     }
                 }

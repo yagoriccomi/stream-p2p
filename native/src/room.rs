@@ -27,9 +27,8 @@ pub fn to_ws(v: &Value) -> Option<Value> {
         "requestTurn" | "cancelRequest" => Some(json!({"type": v["cmd"]})),
         "declineRequest" => Some(json!({"type": "declineRequest", "id": s("id")?})),
         "mod" => {
-            // ponytail: promote/demote/transferOwner (owner-only, rare) stay on the web for now.
             let (action, id) = (s("action")?, s("id")?);
-            ["muteForAll", "kick", "ban"].contains(&action).then(|| json!({"type": "mod", "action": action, "id": id}))
+            ["muteForAll", "kick", "ban", "promote", "demote", "transferOwner"].contains(&action).then(|| json!({"type": "mod", "action": action, "id": id}))
         }
         _ => None,
     }
@@ -168,7 +167,8 @@ mod tests {
         assert_eq!(to_ws(&json!({"cmd": "rename", "name": " Ana "})), Some(json!({"type": "rename", "name": "Ana"})));
         assert_eq!(to_ws(&json!({"cmd": "passTurn", "id": "x"})), Some(json!({"type": "passTurn", "id": "x"})));
         assert_eq!(to_ws(&json!({"cmd": "mod", "action": "ban", "id": "x"})), Some(json!({"type": "mod", "action": "ban", "id": "x"})));
-        assert_eq!(to_ws(&json!({"cmd": "mod", "action": "transferOwner", "id": "x"})), None);
+        assert_eq!(to_ws(&json!({"cmd": "mod", "action": "transferOwner", "id": "x"})), Some(json!({"type": "mod", "action": "transferOwner", "id": "x"})));
+        assert_eq!(to_ws(&json!({"cmd": "mod", "action": "nuke", "id": "x"})), None);
         assert_eq!(to_ws(&json!({"cmd": "mod", "action": "kick"})), None);
         assert_eq!(to_ws(&json!({"cmd": "stats"})), None);
     }
