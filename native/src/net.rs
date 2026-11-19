@@ -94,7 +94,19 @@ impl Peer {
     /// `codec` is what the encoder makes; `offered` is what this PC encodes, announced in that
     /// order after `codec` (the SDP announces only what the machine does [20]).
     pub fn offer(id: &str, addr: SocketAddr, relays: &[Candidate], codec: Codec, profile: Profile, offered: &[Codec]) -> (Peer, Value) {
-        let mut b = Rtc::builder().clear_codecs().enable_opus(true, false);
+        Self::build(id, addr, relays, codec, profile, offered, false)
+    }
+
+    /// A relay child (viewer.rs): RTP mode, the parent's packets go out with their payload intact.
+    /// ponytail: always offers H.264 42e01f; the forwarded stream keeps the parent's profile, which the
+    /// H.264 decoders in Chrome/Edge and Media Foundation take anyway. Pass the parent's profile
+    /// when a strict decoder (Firefox) has to be a child.
+    pub fn relay_offer(id: &str, addr: SocketAddr) -> (Peer, Value) {
+        Self::build(id, addr, &[], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264], true)
+    }
+
+    fn build(id: &str, addr: SocketAddr, relays: &[Candidate], codec: Codec, profile: Profile, offered: &[Codec], rtp_mode: bool) -> (Peer, Value) {
+        let mut b = Rtc::builder().set_rtp_mode(rtp_mode).set_stats_interval(rtp_mode.then_some(Duration::from_secs(2))).clear_codecs().enable_opus(true, false);
         for c in std::iter::once(codec).chain(offered.iter().copied().filter(|&c| c != codec)) {
             add_codec(&mut b, c, profile);
         }
@@ -299,5 +311,20 @@ mod tests {
         assert!(sig[0]["candidate"]["candidate"].as_str().unwrap().contains(" 6001 typ relay"));
         assert_eq!(sig[0]["nid"], p.nid.as_str());
         assert!(!p.stale(&[relay(6001)]));
+    }
+
+    /// A dead connection is offered again 1, 2, 4, then 5 s (the cap) after the last offer.
+    #[test]
+    fn retry_backoff_1_2_4_5_s() {
+        let (mut p, _) = Peer::offer("v1", addr(), &[], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
+        p.rtc.disconnect();
+        let t = p.offered_at;
+        assert!(p.needs_retry(t), "first try: at once");
+        for (tries, s) in [(1, 1), (2, 2), (3, 4), (4, 5), (9, 5)] {
+            p.tries = tries;
+            let wait = Duration::from_secs(s);
+            assert!(!p.needs_retry(t + wait - Duration::from_millis(1)), "try {tries}: before {s} s");
+            assert!(p.needs_retry(t + wait), "try {tries}: at {s} s");
+        }
     }
 }
