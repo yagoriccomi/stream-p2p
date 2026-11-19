@@ -1,0 +1,228 @@
+{
+  "label": "s8a-fb-h265-1",
+  "at": "2026-11-13T21:28:10.753Z",
+  "viewer": "edge Edg/157.0.4341.46",
+  "source": "synth 1080p60 + relógio",
+  "offeredProfile": "42e01f",
+  "noHw": false,
+  "measureMs": 5000,
+  "firstFrameMs": 1119,
+  "steady": {
+    "resolution": "1920x1080",
+    "fps": 57.5,
+    "kbps": 7926,
+    "freezes": 0,
+    "lost": 0,
+    "codec": "video/H264 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    "latencyMs": {
+      "median": 81,
+      "p95": 89,
+      "samples": 40
+    },
+    "audio": {
+      "kbps": 128,
+      "packetsPerS": 49.9,
+      "samplesPerS": 48000,
+      "level": 0.20133060701315347
+    },
+    "presenter": {
+      "workingSetMB": 84.8,
+      "peakWorkingSetMB": 88.3,
+      "cpuMs": 2000,
+      "cpuPctOfOneCore": 14.5
+    },
+    "viewerBuffer": {
+      "jitterBufferTargetMs": 48,
+      "showTimeMs": 60
+    },
+    "maxFrameGap": {
+      "maxGapMs": 63,
+      "frames": 269
+    }
+  },
+  "liveBitrate": [
+    {
+      "kbps": 4000,
+      "viewer": {
+        "maxGapMs": 35,
+        "frames": 130
+      }
+    },
+    {
+      "kbps": 8000,
+      "viewer": {
+        "maxGapMs": 56,
+        "frames": 75
+      }
+    }
+  ],
+  "encoderFaults": [
+    {
+      "injected": 1,
+      "viewer": {
+        "maxGapMs": 35,
+        "frames": 160
+      }
+    },
+    {
+      "injected": 2,
+      "viewer": {
+        "maxGapMs": 146,
+        "frames": 152
+      }
+    }
+  ],
+  "fallback": [
+    {
+      "codec": "H.264",
+      "software": false,
+      "warning": "O codificador falhou, reiniciando.",
+      "viewer": {
+        "maxGapMs": 90,
+        "frames": 156
+      }
+    },
+    {
+      "codec": "H.264",
+      "software": true,
+      "warning": "O codificador da placa de vídeo falhou de novo. A transmissão vai usar mais processador.",
+      "viewer": {
+        "maxGapMs": 42,
+        "frames": 159
+      }
+    },
+    {
+      "codec": "H.264",
+      "software": true,
+      "warning": "O codificador falhou, reiniciando.",
+      "viewer": {
+        "maxGapMs": 42,
+        "frames": 160
+      }
+    }
+  ],
+  "warnings": [
+    "O codificador falhou, reiniciando.",
+    "O codificador falhou, reiniciando.",
+    "O codificador da placa de vídeo falhou de novo. A transmissão vai usar mais processador.",
+    "O codificador falhou, reiniciando."
+  ],
+  "afterFaults": {
+    "resolution": "1920x1080",
+    "framesSinceSteady": 1226
+  },
+  "presenterStats": {
+    "audioSamples": 1634880,
+    "bitrate": 8000000,
+    "bytes": 32602265,
+    "captured": 1935,
+    "code": "qd7u-ep",
+    "codec": "H.264",
+    "connected": 1,
+    "dropped": 9,
+    "encodeMsAvg": 8.109193146417423,
+    "encoded": 1926,
+    "encoder": "Microsoft H264 Video Encoder MFT (software)",
+    "faults": 9,
+    "h": 1080,
+    "keys": 1,
+    "live": [
+      {
+        "atMs": 1317,
+        "event": "fallback",
+        "from": "H.265",
+        "to": "H.264"
+      },
+      {
+        "applyMs": 0.016399999999999998,
+        "atMs": 12906,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 4000,
+        "maxEncoderGapMs": 20.4636,
+        "ok": true
+      },
+      {
+        "applyMs": 0.0133,
+        "atMs": 15942,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 8000,
+        "maxEncoderGapMs": 64.316,
+        "ok": true
+      },
+      {
+        "atMs": 22091,
+        "codec": "H.264",
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 107.96,
+        "software": false
+      },
+      {
+        "atMs": 25055,
+        "codec": "H.264",
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 55.8063,
+        "software": false
+      },
+      {
+        "atMs": 28032,
+        "codec": "H.264",
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 3.7122,
+        "software": true
+      },
+      {
+        "atMs": 31076,
+        "codec": "H.264",
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 7.6545,
+        "software": true
+      }
+    ],
+    "notice": "O codificador da placa de vídeo falhou de novo. A transmissão vai usar mais processador.",
+    "offered": [
+      "H.264",
+      "H.265",
+      "AV1"
+    ],
+    "peers": 1,
+    "profile": "42e01f",
+    "recreates": 4,
+    "skipped": 0,
+    "software": true,
+    "w": 1920
+  },
+  "presenterLog": [
+    "formatos deste PC: H.264 (NVIDIA H.264 Encoder MFT), H.265 (NVIDIA HEVC Encoder MFT), AV1 (NVIDIA AV1 Encoder MFT)",
+    "codificador: H.265 NVIDIA HEVC Encoder MFT (",
+    "1920x1080@60, 8000 kbps, perfil 42e01f)",
+    "rede: 192.168.0",
+    ".250:58271 (UDP)",
+    "servidor: conectado",
+    "transmissão: iniciada (1080p60)",
+    "espectador c95cfa: oferta enviada",
+    "aviso: espectador não decodifica H.265; usando H.264 (espectador não decodifica H.265",
+    ")",
+    "espectador c95cfa: conectado",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "codificador: erro 0x8000ffff",
+    ", quadro descartado",
+    "aviso: O codificador falhou, reiniciando. (",
+    "falha injetada (teste) (0x8000FFFF))",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "aviso: O codificador falhou, reiniciando. (",
+    "falha injetada (teste) (0x8000FFFF))",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "aviso: O codificador da placa de vídeo falhou de novo. A transmissão vai usar mais processador. (falha injetada (teste)",
+    " (0x8000FFFF))",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "aviso: O codificador falhou, reiniciando. (falha injetada (teste) (0x",
+    "8000FFFF))"
+  ],
+  "failures": []
+}

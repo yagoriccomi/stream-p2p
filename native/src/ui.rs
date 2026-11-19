@@ -818,6 +818,9 @@ fn start(server: &str, audio: &str, name: &str, src: Src, app: slint::Weak<App>)
                 });
             } else if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
                 let _ = app.upgrade_in_event_loop(move |a| on_event(&a, m));
+            } else if let Some(n) = line.strip_prefix("Aviso: ") {
+                let n = n.to_string();
+                let _ = app.upgrade_in_event_loop(move |a| a.set_status(n.into()));
             }
         }
         let _ = app.upgrade_in_event_loop(|a| {

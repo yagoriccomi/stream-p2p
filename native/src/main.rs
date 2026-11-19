@@ -52,6 +52,8 @@ use net::{Answer, Peer, PT_OPUS};
 const MODE: &str = "1080p60";
 const DEFAULT_KBPS: u32 = 8000; // server/topology.js MODES['1080p60']
 const KEY_MIN_GAP: Duration = Duration::from_millis(500);
+/// Recreates of the same encoder before falling back: other format to H.264, then GPU to software [ADR §2.9].
+const FALLBACK_AFTER: u64 = 3;
 
 pub struct Args {
     server: String,
@@ -174,24 +176,34 @@ fn d3d() -> (ID3D11Device, ID3D11DeviceContext) {
 
 /// Hardware MFT first; without one, the Microsoft software MFT (catalog §2.9 "sem GPU").
 /// Formats other than H.264 exist only on the GPU: if that MFT fails, H.264 takes over.
-fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bps: u32) -> Encoder {
+/// Err only when even the software MFT does not open: the caller decides (exit at start, retry later).
+fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bps: u32) -> windows::core::Result<Encoder> {
     let no_hw = std::env::var("SP2P_TEST_NO_HW").is_ok();
     if codec != Codec::H264 {
         match Encoder::new(device, ctx, w, h, codec, false, profile, bps, false) {
-            Ok(e) => return e,
+            Ok(e) => return Ok(e),
             Err(e) => eprintln!("aviso: este PC não codifica {} ({e}); usando H.264", codec.label()),
         }
     }
     if !software {
         match Encoder::new(device, ctx, w, h, Codec::H264, false, profile, bps, no_hw) {
-            Ok(e) => return e,
+            Ok(e) => return Ok(e),
             Err(e) => eprintln!("aviso: Sua placa de vídeo não codifica vídeo ({e}). A transmissão vai usar mais processador (MFT H.264 de software)."),
         }
     }
-    Encoder::new(device, ctx, w, h, Codec::H264, true, profile, bps, false).unwrap_or_else(|e| {
-        eprintln!("erro: nem o codificador H.264 de software abriu: {e}");
-        std::process::exit(1);
-    })
+    if std::env::var("SP2P_TEST_SW_FAIL").is_ok() {
+        return Err(windows::core::Error::new(E_UNEXPECTED, "falha injetada no MFT de software (teste)"));
+    }
+    Encoder::new(device, ctx, w, h, Codec::H264, true, profile, bps, false)
+}
+
+/// Encoder did not reopen: warn and schedule the next try. Backoff 1 s doubling to 30 s.
+/// ponytail: the old (failing) encoder stays in `enc` until a reopen works; no frames are fed meanwhile.
+fn reopen_failed(e: &windows::core::Error, codec: Codec, sw: bool, wait: Duration) -> (Instant, Duration, Codec, bool) {
+    let wait = (wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+    eprintln!("aviso: O codificador falhou, reiniciando. ({e}; nova tentativa em {} s)", wait.as_secs());
+    println!("Aviso: O codificador falhou, reiniciando.");
+    (Instant::now() + wait, wait, codec, sw)
 }
 
 enum Source {
@@ -262,7 +274,10 @@ fn main() {
     // ponytail: the software MFT is H.264 only; --encoder software forces H.264.
     let mut offered: Vec<Codec> = probed.iter().map(|p| p.0).filter(|&c| !args.software || c == Codec::H264).collect();
     let (want, mut notice) = encode::pick(args.codec, &offered);
-    let mut enc = make_encoder(&device, &ctx, w, h, want, args.software, profile, args.kbps * 1000);
+    let mut enc = make_encoder(&device, &ctx, w, h, want, args.software, profile, args.kbps * 1000).unwrap_or_else(|e| {
+        eprintln!("erro: nem o codificador H.264 de software abriu: {e}");
+        std::process::exit(1); // only the first open may exit; later ones retry (`retry`)
+    });
     if enc.codec != want {
         offered.retain(|&c| c != want);
         notice = Some(format!("este PC não codifica {}; usando H.264", want.label()));
@@ -319,6 +334,8 @@ fn main() {
     let mut watch_gap_until: Option<Instant> = None;
     let mut last_out = Instant::now();
     let mut faults = Faults::new();
+    // Encoder that did not reopen [ADR §2.9]: (when, backoff, codec, software). Video pauses meanwhile.
+    let mut retry: Option<(Instant, Duration, Codec, bool)> = None;
     let mut inject = 0u32;
     let mut audio_next = Instant::now();
     let mut src_stats_at = Instant::now();
@@ -397,7 +414,10 @@ fn main() {
                             live.push(json!({"event": "fallback", "from": p.codec.label(), "to": "H.264", "atMs": start.elapsed().as_millis() as u64}));
                             notice = Some(n);
                             let (bps, sw) = (enc.bitrate, args.software);
-                            drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, Codec::H264, sw, profile, bps)));
+                            match make_encoder(&device, &ctx, w, h, Codec::H264, sw, profile, bps) {
+                                Ok(e) => drop(std::mem::replace(&mut enc, e)),
+                                Err(e) => retry = Some(reopen_failed(&e, Codec::H264, sw, Duration::ZERO)),
+                            }
                             need_input = 0;
                             fed_at.clear();
                             let ids: Vec<String> = peers.keys().cloned().collect();
@@ -419,7 +439,10 @@ fn main() {
                         if profile != Profile::ConstrainedBaseline {
                             profile = Profile::ConstrainedBaseline;
                             let (sw, bps, codec) = (enc.software, enc.bitrate, enc.codec);
-                            drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, codec, sw, profile, bps)));
+                            match make_encoder(&device, &ctx, w, h, codec, sw, profile, bps) {
+                                Ok(e) => drop(std::mem::replace(&mut enc, e)),
+                                Err(e) => retry = Some(reopen_failed(&e, codec, sw, Duration::ZERO)),
+                            }
                             need_input = 0;
                             fed_at.clear();
                         }
@@ -488,6 +511,21 @@ fn main() {
         }
 
         // ── encoder ──
+        if let Some((at, wait, codec, sw)) = retry {
+            if Instant::now() >= at {
+                retry = match make_encoder(&device, &ctx, w, h, codec, sw, profile, enc.bitrate) {
+                    Ok(e) => {
+                        drop(std::mem::replace(&mut enc, e));
+                        need_input = 0;
+                        fed_at.clear();
+                        last_key = Instant::now();
+                        eprintln!("codificador: reaberto ({} {})", enc.codec.label(), enc.name);
+                        None
+                    }
+                    Err(e) => Some(reopen_failed(&e, codec, sw, wait)),
+                };
+            }
+        }
         let mut outputs = vec![];
         let mut failed: Option<windows::core::Error> = None;
         let mut take = |enc: &mut Encoder, outputs: &mut Vec<(Vec<u8>, i64)>, failed: &mut Option<windows::core::Error>| {
@@ -509,7 +547,8 @@ fn main() {
                 }
             }
         };
-        while let Some(t) = enc.poll_event() {
+        // A failed encoder waiting for its reopen is not polled: its errors would restart the backoff.
+        while let Some(t) = retry.is_none().then(|| enc.poll_event()).flatten() {
             busy = true;
             if t == windows::Win32::Media::MediaFoundation::METransformNeedInput.0 as u32 {
                 need_input += 1;
@@ -540,7 +579,7 @@ fn main() {
                 }
             }
         };
-        if let Some(nv12) = nv12 {
+        if let Some(nv12) = nv12.filter(|_| retry.is_none()) {
             busy = true;
             c.captured += 1;
             if want_key && last_key.elapsed() >= KEY_MIN_GAP {
@@ -565,15 +604,43 @@ fn main() {
             c.faults += 1;
             c.dropped += 1;
             if faults.hit(Instant::now()) {
-                eprintln!("aviso: O codificador falhou, reiniciando ({e})");
-                let (sw, bps, codec) = (enc.software, enc.bitrate, enc.codec);
+                // ponytail: lifetime count, no decay; a rare fault days apart still adds up. Time window if it shows.
+                let (mut sw, bps, mut codec) = (enc.software, enc.bitrate, enc.codec);
+                let n = if c.recreates + 1 < FALLBACK_AFTER {
+                    "O codificador falhou, reiniciando."
+                } else if codec != Codec::H264 {
+                    codec = Codec::H264;
+                    "O codificador falhou de novo. Mudamos para H.264."
+                } else if !sw {
+                    sw = true;
+                    "O codificador da placa de vídeo falhou de novo. A transmissão vai usar mais processador."
+                } else {
+                    "O codificador falhou, reiniciando."
+                };
+                eprintln!("aviso: {n} ({e})");
+                println!("Aviso: {n}"); // the window shows it (ui.rs start)
+                if (codec, sw) != (enc.codec, enc.software) {
+                    notice = Some(n.into()); // stats: the format/encoder in use changed
+                }
                 let t = Instant::now();
-                drop(std::mem::replace(&mut enc, make_encoder(&device, &ctx, w, h, codec, sw, profile, bps)));
+                match make_encoder(&device, &ctx, w, h, codec, sw, profile, bps) {
+                    Ok(e) => drop(std::mem::replace(&mut enc, e)),
+                    Err(e) => retry = Some(reopen_failed(&e, codec, sw, Duration::ZERO)),
+                }
                 need_input = 0;
                 fed_at.clear();
                 c.recreates += 1;
                 last_key = Instant::now();
-                live.push(json!({"event": "recreate", "error": format!("{:#010x}", e.code().0), "ms": t.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                live.push(json!({"event": "recreate", "error": format!("{:#010x}", e.code().0), "codec": enc.codec.label(), "software": enc.software, "ms": t.elapsed().as_secs_f64() * 1000.0, "atMs": start.elapsed().as_millis() as u64}));
+                if peers.values().any(|p| p.codec != enc.codec) {
+                    offered.retain(|&c| c == enc.codec);
+                    let ids: Vec<String> = peers.keys().cloned().collect();
+                    for id in ids {
+                        let (np, data) = Peer::offer(&id, addr, &relays.candidates(), enc.codec, profile, &offered);
+                        signaling.send(json!({"type": "signal", "to": id, "data": data}));
+                        peers.insert(id, np);
+                    }
+                }
             } else {
                 eprintln!("codificador: erro {:#010x}, quadro descartado", e.code().0);
             }
@@ -756,5 +823,51 @@ mod tests {
         let u = args(&["--server", "http://x", "--ui", "--render", "swapchain", "--window", "1234"]).unwrap();
         assert_eq!((u.ui, u.render, u.window), (true, ui::Render::Swapchain, Some(1234)));
         assert!(args(&["--server", "http://x", "--render", "gdi"]).is_err());
+    }
+
+    /// Recovery never exits [ADR §2.9]: with even the software MFT failing, `make_encoder` is Err
+    /// and the backoff grows 1, 2, 4 ... 30 s.
+    #[test]
+    fn software_mft_failure_is_err_with_backoff() {
+        let (device, ctx) = d3d();
+        std::env::set_var("SP2P_TEST_SW_FAIL", "1");
+        let r = make_encoder(&device, &ctx, 640, 360, Codec::H264, true, Profile::ConstrainedBaseline, 2_000_000);
+        std::env::remove_var("SP2P_TEST_SW_FAIL");
+        assert_eq!(r.err().map(|e| e.code()), Some(E_UNEXPECTED));
+        let mut wait = Duration::ZERO;
+        let mut seen = vec![];
+        for _ in 0..7 {
+            let e = windows::core::Error::new(E_UNEXPECTED, "x");
+            wait = reopen_failed(&e, Codec::H264, true, wait).1;
+            seen.push(wait.as_secs());
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    /// Cause of the MFT's 0x8000FFFF [ADR §2.9]: ProcessOutput on the async MFT without a pending
+    /// HaveOutput event. The MFT keeps working afterwards (so one error only drops the frame).
+    #[test]
+    fn take_without_pending_output_is_e_unexpected() {
+        use windows::Win32::Media::MediaFoundation::{METransformHaveOutput, METransformNeedInput};
+        let (device, ctx) = d3d();
+        let mut enc = Encoder::new(&device, &ctx, 640, 360, Codec::H264, false, Profile::ConstrainedBaseline, 2_000_000, false).unwrap();
+        if enc.sync() {
+            return; // no GPU MFT here: the sync software MFT answers NEED_MORE_INPUT instead
+        }
+        assert_eq!(enc.take().unwrap_err().code(), E_UNEXPECTED);
+        let mut synth = Synth::new(640, 360);
+        let (t0, mut got) = (Instant::now(), 0);
+        while got < 3 && t0.elapsed() < Duration::from_secs(5) {
+            while let Some(t) = enc.poll_event() {
+                if t == METransformNeedInput.0 as u32 {
+                    let nv12 = capture::tex(&device, 640, 360, DXGI_FORMAT_NV12, Some(synth.draw())).unwrap();
+                    enc.feed(&nv12, got * 166_666).unwrap();
+                } else if t == METransformHaveOutput.0 as u32 {
+                    got += enc.take().unwrap().map_or(0, |_| 1);
+                    assert_eq!(enc.take().unwrap_err().code(), E_UNEXPECTED, "a second take has nothing pending");
+                }
+            }
+        }
+        assert_eq!(got, 3, "the MFT recovers after the error");
     }
 }
