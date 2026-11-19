@@ -1057,7 +1057,7 @@ fn on_event(a: &App, m: serde_json::Value) {
         }
         "chat" => {
             CHAT.with(|c| {
-                c.push(crate::room::chat_line(&m).into());
+                c.push(crate::room::chat_line(&m, crate::room::tz_bias()).into());
                 if c.row_count() > 300 {
                     c.remove(0); // web keeps the last 300 too
                 }

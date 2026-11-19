@@ -123,9 +123,24 @@ pub fn turn(s: &Value, me: &str, now_ms: u64) -> Turn {
     Turn { label, action, presenting, paused: presenting && s["presenterState"]["paused"].as_bool().unwrap_or(false), banner, next }
 }
 
-/// One line of the chat log. ponytail: no HH:MM like the web (needs the local time zone).
-pub fn chat_line(m: &Value) -> String {
-    format!("{}: {}", m["name"].as_str().unwrap_or_default(), m["text"].as_str().unwrap_or_default())
+/// One line of the chat log, "HH:MM name: text" like the web. `bias_min` = UTC minus local time.
+pub fn chat_line(m: &Value, bias_min: i64) -> String {
+    let (name, text) = (m["name"].as_str().unwrap_or_default(), m["text"].as_str().unwrap_or_default());
+    match m["at"].as_i64() {
+        Some(at) => {
+            let min = (at / 60_000 - bias_min).rem_euclid(24 * 60);
+            format!("{:02}:{:02} {name}: {text}", min / 60, min % 60)
+        }
+        None => format!("{name}: {text}"),
+    }
+}
+
+/// Current local time zone bias in minutes (UTC = local + bias), daylight saving included.
+pub fn tz_bias() -> i64 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    let r = unsafe { GetTimeZoneInformation(&mut tz) };
+    (tz.Bias + if r == 2 { tz.DaylightBias } else { tz.StandardBias }) as i64
 }
 
 /// Status line for errors and notices, in the web's words (web/app.js).
@@ -165,7 +180,9 @@ mod tests {
         assert_eq!((v["me"].as_str(), v["session"]["code"].as_str()), (Some("me1"), Some("abcd-ef")));
         assert!(event(&json!({"type": "chat", "name": "A", "text": "oi"}), "").is_some());
         assert!(event(&json!({"type": "signal"}), "").is_none());
-        assert_eq!(chat_line(&json!({"type": "chat", "name": "A", "text": "oi"})), "A: oi");
+        assert_eq!(chat_line(&json!({"type": "chat", "name": "A", "text": "oi"}), 0), "A: oi");
+        // 1970-01-01 01:05 UTC shown in UTC-3 is 22:05.
+        assert_eq!(chat_line(&json!({"name": "A", "text": "oi", "at": 3_900_000}), 180), "22:05 A: oi");
     }
 
     #[test]
