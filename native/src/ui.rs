@@ -180,6 +180,8 @@ slint::slint! {
         in-out property <string> new-name;
         // Two-click confirm for Remover/Bloquear, like the web confirm(): first click arms "kick<id>".
         in-out property <string> armed;
+        // Armed button falls back to normal after 3 s, so a stray later click does not confirm.
+        Timer { interval: 3s; running: root.armed != ""; triggered => { root.armed = ""; } }
         callback volume(string, float);
         callback send-chat();
         callback rename();
