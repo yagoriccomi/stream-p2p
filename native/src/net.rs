@@ -5,6 +5,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use str0m::bwe::Bitrate;
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::format::{Codec as RtpCodec, FormatParams};
 use str0m::media::{Direction, Frequency, MediaKind, Mid};
@@ -21,6 +22,10 @@ pub const PT_OPUS: u8 = 111; // str0m's enable_opus PT
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10); // web/stream.js connectDeadline
 const RECOVER_BASE: Duration = Duration::from_secs(1);
 const RECOVER_MAX: Duration = Duration::from_secs(5);
+/// Relay children: BWE starts at the intact stream's rate and probes past 1.25× of it, so the
+/// rung can go back up (rung.rs).
+pub const BWE_START_KBPS: u64 = 8000;
+const BWE_DESIRED_KBPS: u64 = 12_000;
 
 /// The IPv4 the default route uses (what a viewer on the LAN or this PC reaches), or SP2P_BIND_IP.
 pub fn local_ip() -> String {
@@ -101,17 +106,24 @@ impl Peer {
     }
 
     /// A relay child (viewer.rs): RTP mode, the parent's packets go out with their payload intact,
-    /// so the offer announces the parent's profile-level-id `plid` (what the stream really is).
+    /// so the offer announces the parent's profile-level-id `plid` (what the stream really is), with
+    /// a TWCC bandwidth estimate (EgressBitrateEstimate) for the rung (slice 4).
     pub fn relay_offer(id: &str, addr: SocketAddr, plid: u32) -> (Peer, Value) {
         Self::build(id, addr, &[], Codec::H264, plid, &[Codec::H264], true)
     }
 
     fn build(id: &str, addr: SocketAddr, relays: &[Candidate], codec: Codec, plid: u32, offered: &[Codec], rtp_mode: bool) -> (Peer, Value) {
         let mut b = Rtc::builder().set_rtp_mode(rtp_mode).set_stats_interval(rtp_mode.then_some(Duration::from_secs(2))).clear_codecs().enable_opus(true, false);
+        if rtp_mode {
+            b = b.enable_bwe(Some(Bitrate::kbps(BWE_START_KBPS)));
+        }
         for c in std::iter::once(codec).chain(offered.iter().copied().filter(|&c| c != codec)) {
             add_codec(&mut b, c, plid);
         }
         let mut rtc = b.build(Instant::now());
+        if rtp_mode {
+            rtc.bwe().set_bitrate(Bitrate::kbps(BWE_START_KBPS / 10), Bitrate::kbps(BWE_DESIRED_KBPS));
+        }
         let direct = std::env::var("SP2P_RELAY_ONLY").is_err();
         if direct {
             let _ = rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));

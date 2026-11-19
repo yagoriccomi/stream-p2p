@@ -3,10 +3,16 @@
 //! swap chain in its own window, and plays Opus through WASAPI, lined up with the video by the
 //! RTCP Sender Reports. Latency is read from the bench clock in the picture up to the vsync
 //! (GetFrameStatistics). `{"cmd":"stats"}` on stdin prints the window's numbers and resets them.
+//! `{"cmd":"cap","kbps":N}` (test) caps what arrives from the parent to N kbps, 0 = off;
+//! `{"cmd":"slow","ms":N}` (test) adds N ms to every re-encode time (a contended GPU).
 //! Slice 3, relay: children the server hangs on us get the parent's RTP as it arrives, payload,
 //! sequence numbers and timestamps intact (str0m RTP mode, ported from e2e/bench/native), as they
 //! leave a packet buffer of our own jitterMs (the server sizes the children's buffers on that),
 //! never waiting on our decoder. Their keyframe requests go up at most every 500 ms.
+//! Slice 4: a child whose bandwidth estimate (TWCC) can't take the intact stream gets a 720p
+//! re-encode of our decoded pictures instead (rung.rs, transcode.rs), switched on keyframes with
+//! its sequence numbers continuous. If re-encoding misses its deadline the relay has no headroom
+//! and those children go back to the intact stream.
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +25,9 @@ use serde_json::{json, Value};
 use str0m::change::SdpOffer;
 use str0m::media::{KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::bwe::BweKind;
 use str0m::rtp::{RawPacket, RtpWrite, SeqNo};
+use str0m::unversioned::{H264Packetizer, Packetizer};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 use windows::core::{w, Result, HSTRING};
@@ -32,6 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::decode::{Decoder, Frame};
 use crate::encode::Profile;
+use crate::rung::{Lane, Mode, Rung, DOWN};
+use crate::transcode::{starts_key, Transcoder};
 use crate::net::{Answer, Peer, PT_H264, PT_OPUS};
 use crate::encode::Codec;
 use str0m::format::Codec as RtpCodec;
@@ -47,6 +57,21 @@ const MAX_AUDIO_S: f64 = 0.06; // more than this queued for the device: drop the
 const BEHIND_S: f64 = 0.034; // two frames late: decode without presenting to catch up
 const DEVICE_FILL_S: f64 = 0.03; // what we keep in the WASAPI buffer: enough for its period, no more
 const RCVBUF: i32 = 4 << 20; // a 1080p keyframe arrives as one burst; Windows' default 64 KB drops it
+/// Re-encoding slower than this (p95, picture decoded to access unit out) means no headroom: the
+/// per-hop budget of slice 4 (bench 4.2 ms, contended GPU 25-31 ms p95 [18]).
+const TRANSCODE_DEADLINE_MS: f64 = 15.0;
+const TRANSCODE_WINDOW: usize = 60; // pictures in the p95 above (1 s)
+const NO_ROOM_HOLD: Duration = Duration::from_secs(30); // before trying to re-encode again
+/// 720p bitrate: this share of the lowest estimate among the low-rung children, within the range.
+const LOW_SHARE: f64 = 0.7;
+const CUT_DRAIN: Duration = Duration::from_millis(200);
+const LOW_BPS: (f64, f64) = (500_000.0, 4_000_000.0);
+const RTP_MTU: usize = 1100; // str0m's 1150-byte datagram minus the SRTP tag, with room
+
+/// COM objects of the multithread-protected device (crate::d3d), handed to the thread that makes
+/// the transcoder and back: only one thread holds them at a time.
+struct Ours<T>(T);
+unsafe impl<T> Send for Ours<T> {}
 
 /// Releases each item `target` s after the fastest arrival seen for its media time (seconds).
 /// ponytail: fixed target from the server, no clock drift correction; adapt when long sessions drift.
@@ -392,6 +417,9 @@ struct Stats {
     fwd_pkts: u64,
     fwd_ms: Vec<f64>,
     up_plis: u32,
+    tc_ms: Vec<f64>,
+    low_aus: u64,
+    low_bytes: usize,
 }
 
 fn pct(v: &mut [f64], p: usize) -> Option<f64> {
@@ -472,12 +500,27 @@ pub fn run(server: &str, code: &str, name: &str) {
     // Test hook: drop 1 in N incoming packets (exercises freeze + PLI end to end).
     let loss: u64 = std::env::var("SP2P_TEST_LOSS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut rx_n = 0u64;
+    // Test hook: cap what comes from the parent to N kbps ({"cmd":"cap","kbps":N}; 0 = off).
+    let mut cap_kbps = 0.0f64;
+    let mut cap_free = Instant::now();
+    let mut capq: VecDeque<(Instant, Vec<u8>, std::net::SocketAddr)> = VecDeque::new();
     let mut kids: HashMap<String, Peer> = HashMap::new();
     let mut kid_key = false; // a child asked for a keyframe
     let mut kid_rtt: HashMap<String, f64> = HashMap::new();
     let mut fwd: [Jitter<Fwd>; 2] = [Jitter::new(), Jitter::new()]; // relay buffer (video, audio)
     let mut plid = Profile::ConstrainedBaseline.level_id(); // the parent's H.264 profile, offered to children
-
+    let mut lanes: HashMap<String, Lane> = HashMap::new();
+    let mut tc: Option<Transcoder> = None;
+    let mut tc_making: Option<std::thread::JoinHandle<Ours<windows::core::Result<(Transcoder, Instant)>>>> = None;
+    let mut tc_recent: VecDeque<f64> = VecDeque::new();
+    let mut no_room: Option<Instant> = None; // when re-encoding last missed its deadline
+    let mut packetizer = H264Packetizer::default();
+    let mut prev_rtp: Option<u32> = None; // last intact video packet out of our buffer
+    let (mut rate_bytes, mut rate_at, mut full_bps) = (0usize, Instant::now(), 0.0f64); // intact video rate
+    // Test hook: added to every re-encode time (a contended GPU, e2e/native-4.js; {"cmd":"slow","ms":N}).
+    let mut slow_ms = 0.0f64;
+    let mut key_asked: Option<Instant> = None; // last keyframe asked of the re-encode
+    let mut cut_at: Option<Instant> = None; // last child cut off the intact stream
     loop {
         if !screen.pump() {
             return;
@@ -557,6 +600,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                                         let (np, data) = Peer::relay_offer(id, addr, plid);
                                         signaling.send(json!({"type": "signal", "to": id, "data": data}));
                                         *c = np;
+                                        lanes.remove(id);
                                     }
                                 }
                                 signaling.send(json!({"type": "signal", "to": from, "data": {"sdp": {"type": "answer", "sdp": a}, "nid": nid}}));
@@ -581,13 +625,29 @@ pub fn run(server: &str, code: &str, name: &str) {
 
         // ── network: one datagram at a time, so each forwarded packet keeps its own arrival ──
         loop {
-        let got = sock.recv_from(&mut buf);
+        let held = capq.front().is_some_and(|(t, ..)| *t <= Instant::now());
+        let got = match capq.pop_front_if(|_| held) {
+            Some((_, d, f)) => {
+                buf[..d.len()].copy_from_slice(&d);
+                Ok((d.len(), f))
+            }
+            None => sock.recv_from(&mut buf),
+        };
         let now = Instant::now();
         if let Ok((n, from)) = got {
             busy = true;
             let Ok(contents) = buf[..n].try_into() else { continue };
             let input = Input::Receive(now, Receive { proto: Protocol::Udp, source: from, destination: addr, contents });
             if let Some(u) = up.as_mut().filter(|u| u.rtc.accepts(&input)) {
+                // Test hook: a slow downlink from the parent (e2e/bench-relay.js's model).
+                if cap_kbps > 0.0 && !held {
+                    let queued = cap_free.saturating_duration_since(now);
+                    if queued <= Duration::from_millis(200) {
+                        cap_free = now + queued + Duration::from_secs_f64(n as f64 * 8.0 / (cap_kbps * 1000.0));
+                        capq.push_back((cap_free, buf[..n].to_vec(), from));
+                    }
+                    continue;
+                }
                 rx_n += 1;
                 if loss == 0 || rx_n % loss != 0 {
                     let _ = u.rtc.handle_input(input);
@@ -701,10 +761,29 @@ pub fn run(server: &str, code: &str, name: &str) {
             loop {
                 let late = q.late(secs(now));
                 let Some(p) = q.pop(secs(now)) else { break };
+                let first = i == 0 && prev_rtp != Some(p.rtp);
+                let key_start = first && starts_key(&p.data);
+                if i == 0 {
+                    prev_rtp = Some(p.rtp);
+                    rate_bytes += p.data.len();
+                }
                 for c in kids.values_mut().filter(|c| c.connected) {
-                    let m = if i == 0 { c.video } else { c.audio };
+                    let (m, seq) = if i == 0 {
+                        let lane = lanes.entry(c.id.clone()).or_insert_with(Lane::new);
+                        let Some((seq, cut)) = lane.intact(*p.seq, p.rtp, p.marker, first, key_start) else { continue };
+                        if cut {
+                            // The re-encoded keyframe waits 250 ms (the loop below): the child's
+                            // short link still holds the intact frames, and the burst would be lost.
+                            key_asked = Some(now);
+                            cut_at = Some(now);
+                        }
+                        (c.video, SeqNo::from(seq))
+                    } else {
+                        (c.audio, p.seq)
+                    };
                     if let Some(tx) = c.rtc.direct_api().stream_tx_by_mid(m, None) {
-                        tx.write_rtp(RtpWrite::new(p.pt.into(), p.seq, p.rtp, now, p.data.clone()).marker(p.marker).ext_vals(p.ext.clone()).nackable(true));
+                        tx.set_unpaced(true); // BWE on: the pacer would hold a keyframe burst for ~100s of ms [18]
+                        tx.write_rtp(RtpWrite::new(p.pt.into(), seq, p.rtp, now, p.data.clone()).marker(p.marker).ext_vals(p.ext.clone()).nackable(true));
                         st.fwd_pkts += 1;
                     }
                 }
@@ -717,11 +796,20 @@ pub fn run(server: &str, code: &str, name: &str) {
         if kids.is_empty() {
             fwd.iter_mut().for_each(Jitter::clear);
         }
+        if rate_at.elapsed() >= Duration::from_secs(1) {
+            full_bps = rate_bytes as f64 * 8.0 / rate_at.elapsed().as_secs_f64();
+            (rate_bytes, rate_at) = (0, Instant::now());
+        }
         let tnow = Instant::now();
         for c in kids.values_mut() {
             let _ = c.rtc.handle_input(Input::Timeout(tnow));
             loop {
                 match c.rtc.poll_output() {
+                    // With BWE on, the pacer releases one packet per timeout, the next due 1 µs
+                    // later: drain what is due now instead of one packet per loop pass.
+                    Ok(Output::Timeout(t)) if t <= Instant::now() + Duration::from_millis(1) => {
+                        let _ = c.rtc.handle_input(Input::Timeout(t.max(Instant::now())));
+                    }
                     Ok(Output::Timeout(_)) => break,
                     Ok(Output::Transmit(t)) => {
                         let _ = sock.send_to(&t.contents, t.destination);
@@ -730,7 +818,24 @@ pub fn run(server: &str, code: &str, name: &str) {
                         (c.connected, c.tries, kid_key) = (true, 0, true);
                         eprintln!("repasse: {} conectado", &c.id[..c.id.len().min(6)]);
                     }
-                    Ok(Output::Event(Event::KeyframeRequest(_))) => kid_key = true,
+                    // A child on (or going to) the low rung gets its keyframe from our encoder, not
+                    // the parent's: a parent keyframe is a burst every other child pays for.
+                    Ok(Output::Event(Event::KeyframeRequest(_))) => match (lanes.get(&c.id).map(|l| l.mode), tc.as_ref()) {
+                        (Some(Mode::Low | Mode::ToLow), Some(t)) => t.force_key(),
+                        (Some(Mode::ToLow), None) => {}
+                        _ => kid_key = true,
+                    },
+                    Ok(Output::Event(Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. } | BweKind::Remb { estimate, .. }))) => {
+                        let short = &c.id[..c.id.len().min(6)];
+                        let lane = lanes.entry(c.id.clone()).or_insert_with(Lane::new);
+                        let est = estimate.as_u64() as f64;
+                        lane.est = Some(est);
+                        match lane.ladder.update(tnow, est, full_bps) {
+                            Some(Rung::Low) => eprintln!("repasse: {short} desce para 720p (estimativa {:.0} kbps, vídeo {:.0} kbps)", est / 1000.0, full_bps / 1000.0),
+                            Some(Rung::Full) => eprintln!("repasse: {short} volta ao vídeo intacto (estimativa {:.0} kbps)", est / 1000.0),
+                            None => {}
+                        }
+                    }
                     Ok(Output::Event(Event::PeerStats(p))) => {
                         if let Some(rtt) = p.selected_candidate_pair.and_then(|x| x.current_round_trip_time).or(p.rtt) {
                             kid_rtt.insert(c.id.clone(), rtt.as_secs_f64() * 1000.0);
@@ -753,8 +858,130 @@ pub fn run(server: &str, code: &str, name: &str) {
             let (mut np, data) = Peer::relay_offer(&id, addr, plid);
             np.tries = tries;
             signaling.send(json!({"type": "signal", "to": id, "data": data}));
+            lanes.remove(&id);
             kids.insert(id, np);
         }
+        lanes.retain(|id, _| kids.contains_key(id));
+        // Each child's stream follows its rung, unless re-encoding has no headroom here.
+        // ponytail: the ADR moves such a child to a relay with headroom; the server has no message
+        // for that (a relay asking to re-hang one child), so it keeps the intact stream.
+        let room = no_room.is_none_or(|t| t.elapsed() >= NO_ROOM_HOLD);
+        for l in lanes.values_mut() {
+            let want_low = l.ladder.rung == Rung::Low && room;
+            match l.mode {
+                Mode::Full if want_low => (l.mode, l.cut) = (Mode::ToLow, false),
+                Mode::ToFull if want_low => l.mode = Mode::Low, // still on the re-encode
+                Mode::ToLow if !want_low && !l.cut => l.mode = Mode::Full,
+                Mode::ToLow | Mode::Low if !want_low => {
+                    l.mode = Mode::ToFull;
+                    kid_key = true;
+                }
+                _ => {}
+            }
+        }
+
+        // ── low rung: one 720p re-encode shared by the children that need it ──
+        // Made when a child's estimate first falls short (during the ladder's 1 s hold), kept
+        // while we have children, fed only while one needs it; an idle one costs ~7 MB. Made on
+        // another thread: it takes ~90 ms, which on this loop froze the other children too.
+        // ponytail: one idle hardware encoder session per relay after the first drop.
+        let low: Vec<f64> = lanes.values().filter(|l| l.mode != Mode::Full).map(|l| l.est.unwrap_or(LOW_BPS.1)).collect();
+        let short = lanes.values().any(|l| l.mode != Mode::Full || l.est.is_some_and(|e| e < DOWN * full_bps));
+        if kids.is_empty() || !room {
+            if tc.take().is_some() {
+                eprintln!("recodificação: parada");
+            }
+        } else {
+            let bps = (low.iter().copied().fold(f64::MAX, f64::min) * LOW_SHARE).clamp(LOW_BPS.0, LOW_BPS.1);
+            if tc.is_none() && tc_making.is_none() && short && size.0 > 0 {
+                let (d, c, (w, h), t0) = (Ours(d11.clone()), Ours(c11.clone()), size, Instant::now());
+                tc_making = Some(std::thread::spawn(move || {
+                    let (d, c) = (d, c);
+                    Ours(Transcoder::new(&d.0, &c.0, w, h, bps as u32).map(|t| (t, t0)))
+                }));
+            }
+            if tc_making.as_ref().is_some_and(|j| j.is_finished()) {
+                match tc_making.take().unwrap().join().map(|r| r.0) {
+                    Ok(Ok((t, t0))) if t.input == size => {
+                        eprintln!("recodificação: {}x{} para {}x{}, {:.0} kbps (pronta em {} ms)", size.0, size.1, t.out.0, t.out.1, bps / 1000.0, t0.elapsed().as_millis());
+                        tc_recent.clear();
+                        tc = Some(t);
+                    }
+                    Ok(Ok(_)) => {} // the parent changed resolution meanwhile: made again
+                    Ok(Err(e)) => {
+                        eprintln!("recodificação: sem codificador na GPU ({e}); segue intacto");
+                        no_room = Some(Instant::now());
+                    }
+                    Err(_) => no_room = Some(Instant::now()),
+                }
+            }
+            if let Some(t) = tc.as_mut().filter(|_| !low.is_empty()) {
+                if (t.bitrate() as f64 - bps).abs() > 0.1 * bps {
+                    let _ = t.set_bitrate(bps as u32);
+                }
+            }
+        }
+        let aus = match tc.as_mut().map(Transcoder::poll) {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => {
+                eprintln!("recodificação: {e}");
+                no_room = Some(Instant::now());
+                vec![]
+            }
+            None => vec![],
+        };
+        // A child cut from the intact stream waits on a re-encoded keyframe; the cut may have come
+        // before the encoder existed, so keep asking (every 250 ms) until one comes out.
+        if let Some(t) = tc.as_ref() {
+            let waiting = !aus.iter().any(|a| a.key) && lanes.values().any(|l| l.mode == Mode::ToLow && l.cut);
+            if waiting && key_asked.is_none_or(|k| k.elapsed() >= Duration::from_millis(250)) {
+                t.force_key();
+                key_asked = Some(tnow);
+            }
+        }
+        for au in aus {
+            busy = true;
+            let ms = au.ms + slow_ms;
+            st.tc_ms.push(ms);
+            tc_recent.push_back(ms);
+            if tc_recent.len() > TRANSCODE_WINDOW {
+                tc_recent.pop_front();
+            }
+            st.low_aus += 1;
+            st.low_bytes += au.data.len();
+            let Ok(chunks) = packetizer.packetize(RTP_MTU, &au.data) else { continue };
+            let n = chunks.len();
+            let chunks: Vec<Arc<[u8]>> = chunks.into_iter().map(Into::into).collect();
+            let rtp = au.rtp as u32;
+            for c in kids.values_mut().filter(|c| c.connected) {
+                let Some(lane) = lanes.get_mut(&c.id) else { continue };
+                let was = lane.mode;
+                // A keyframe (47 KB at 720p, ~190 ms at 2 Mbps) right after the cut lands on a
+                // link still full of intact frames and is lost: switch on a later one.
+                let draining = was == Mode::ToLow && cut_at.is_some_and(|t| t.elapsed() < CUT_DRAIN);
+                if draining || !lane.low(rtp, au.key) {
+                    continue;
+                }
+                if was != lane.mode {
+                    eprintln!("repasse: {} recebe 720p (chave {} B)", &c.id[..6], au.data.len());
+                }
+                let mut api = c.rtc.direct_api();
+                let Some(tx) = api.stream_tx_by_mid(c.video, None) else { continue };
+                tx.set_unpaced(true);
+                for (k, d) in chunks.iter().enumerate() {
+                    tx.write_rtp(RtpWrite::new(PT_H264.into(), lane.next_seq().into(), rtp, tnow, d.clone()).marker(k + 1 == n).nackable(true));
+                    st.fwd_pkts += 1;
+                }
+            }
+        }
+        // No headroom: the low-rung children go back to the intact stream.
+        let slow = tc_recent.len() >= TRANSCODE_WINDOW && pct(&mut tc_recent.iter().copied().collect::<Vec<_>>(), 95).unwrap_or(0.0) > TRANSCODE_DEADLINE_MS;
+        if slow {
+            eprintln!("recodificação: passou do prazo de {TRANSCODE_DEADLINE_MS} ms (p95); relay sem folga, filhos voltam ao vídeo intacto");
+            no_room = Some(Instant::now());
+            tc_recent.clear();
+        }
+
         let ts = secs(now);
 
         // ── video: jitter buffer → decoder; one picture per pass (Present waits for the vsync),
@@ -775,7 +1002,18 @@ pub fn run(server: &str, code: &str, name: &str) {
                 st.keys += 1;
             }
             match dec.decode(&au.data, (au.rtp * 1000 / 9) as i64) {
-                Ok(Some(f)) => shown = Some((f, au.rtp)),
+                Ok(Some(f)) => {
+                    if tc.as_ref().is_some_and(|t| t.input != (dec.w, dec.h)) {
+                        tc = None; // the parent changed resolution: made again on the next pass
+                    }
+                    if let Some(t) = tc.as_mut().filter(|_| lanes.values().any(|l| l.mode != Mode::Full)) {
+                        if let Err(e) = t.push(&f, au.rtp, Instant::now()) {
+                            eprintln!("recodificação: {e}");
+                            no_room = Some(Instant::now());
+                        }
+                    }
+                    shown = Some((f, au.rtp));
+                }
                 Ok(None) => {}
                 Err(e) => {
                     if st.decode_errors == 0 {
@@ -871,6 +1109,14 @@ pub fn run(server: &str, code: &str, name: &str) {
 
         // ── stats ──
         while let Ok(c) = cmd_rx.try_recv() {
+            if c["cmd"] == "cap" {
+                cap_kbps = c["kbps"].as_f64().unwrap_or(0.0);
+                eprintln!("teste: entrada limitada a {cap_kbps} kbps");
+            }
+            if c["cmd"] == "slow" {
+                slow_ms = c["ms"].as_f64().unwrap_or(0.0);
+                eprintln!("teste: recodificação +{slow_ms} ms");
+            }
             if c["cmd"] == "stats" {
                 let s = std::mem::take(&mut st);
                 let secs = st_at.elapsed().as_secs_f64();
@@ -878,6 +1124,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                 let mut lat = s.lat;
                 let mut skew = s.skew_ms;
                 let mut fwd = s.fwd_ms;
+                let mut tcm = s.tc_ms;
                 let rms = if s.samples > 0 { (s.sumsq / s.samples as f64).sqrt() } else { 0.0 };
                 crate::out(json!({
                     "fps": (s.presents as f64 / secs * 10.0).round() / 10.0, "w": size.0, "h": size.1, "codec": dec.codec.label(),
@@ -888,7 +1135,10 @@ pub fn run(server: &str, code: &str, name: &str) {
                               "avSkewMs": pct(&mut skew, 50), "adjMs": (adj * 1000.0).round(), "deviceMs": dev_lat.load(Ordering::Relaxed) / 1000},
                     "relay": {"children": kids.len(), "connected": kids.values().filter(|c| c.connected).count(), "packets": s.fwd_pkts,
                               "fwdMsP50": pct(&mut fwd, 50), "fwdMsP95": pct(&mut fwd, 95), "fwdMsMax": fwd.last().copied(), "childPlis": s.up_plis,
-                              "childRttMs": kid_rtt.iter().filter(|(k, _)| kids.contains_key(*k)).map(|(_, v)| v.round()).collect::<Vec<_>>()},
+                              "childRttMs": kid_rtt.iter().filter(|(k, _)| kids.contains_key(*k)).map(|(_, v)| v.round()).collect::<Vec<_>>(),
+                              "videoKbps": (full_bps / 1000.0).round(), "noRoom": no_room.is_some_and(|t| t.elapsed() < NO_ROOM_HOLD),
+                              "lanes": lanes.iter().map(|(k, l)| json!({"id": k, "mode": format!("{:?}", l.mode), "estKbps": l.est.map(|e| (e / 1000.0).round())})).collect::<Vec<_>>(),
+                              "transcode": {"aus": s.low_aus, "outKbps": (s.low_bytes as f64 * 8.0 / secs / 1000.0).round(), "msP50": pct(&mut tcm, 50), "msP95": pct(&mut tcm, 95), "kbps": tc.as_ref().map(|t| t.bitrate() / 1000)}},
                 }));
             }
         }
