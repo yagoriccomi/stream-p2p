@@ -106,9 +106,30 @@ slint::slint! {
         in property <string> status: "Escolha o que compartilhar e clique em Começar a transmitir.";
         callback source-changed(int);
         callback toggle();
+        // Voice (slice 6), same keys as the web: V push-to-talk (held), M mic, D deafen.
+        in-out property <bool> mic-on: true;
+        in-out property <bool> deaf;
+        in-out property <bool> ptt;
+        in-out property <bool> ptt-down;
+        callback voice-changed();
         out property <length> preview-x: preview.absolute-position.x;
         out property <length> preview-y: preview.absolute-position.y;
-        init => { Palette.color-scheme = ColorScheme.dark; }
+        init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
+        // Keys the focused widget does not take (LineEdit keeps its letters) bubble up to here.
+        keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == "v" || e.text == "V") { if (!e.repeat && !root.ptt-down) { root.ptt-down = true; root.voice-changed(); } return accept; }
+            if (e.repeat) { return reject; }
+            if (e.text == "m" || e.text == "M") { root.mic-on = !root.mic-on; root.voice-changed(); return accept; }
+            if (e.text == "d" || e.text == "D") { root.deaf = !root.deaf; root.voice-changed(); return accept; }
+            reject
+        }
+        key-released(e) => {
+            if (e.text == "v" || e.text == "V") { root.ptt-down = false; root.voice-changed(); return accept; }
+            reject
+        }
+        // Push-to-talk only while the window has focus: switching away releases V (no stuck mic).
+        focus-lost => { if (root.ptt-down) { root.ptt-down = false; root.voice-changed(); } }
         VerticalLayout {
             padding: 20px;
             spacing: 14px;
@@ -181,7 +202,28 @@ slint::slint! {
                 Text { text: "Convite"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
                 LineEdit { width: 810px; read-only: true; text: root.invite; placeholder-text: "O link aparece aqui ao começar"; accessible-label: "Convite"; }
             }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Voz"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
+                PrimaryButton {
+                    min-width: 200px;
+                    text: root.mic-on ? "Microfone ligado (M)" : "Microfone desligado (M)";
+                    clicked => { root.mic-on = !root.mic-on; root.voice-changed(); }
+                }
+                PrimaryButton {
+                    min-width: 200px;
+                    text: root.deaf ? "Voltar a ouvir (D)" : "Parar de ouvir (D)";
+                    clicked => { root.deaf = !root.deaf; root.voice-changed(); }
+                }
+                PrimaryButton {
+                    min-width: 260px;
+                    text: !root.ptt ? "Aperte para falar: desligado" : root.ptt-down ? "Falando (V)" : "Aperte para falar: segure V";
+                    clicked => { root.ptt = !root.ptt; root.voice-changed(); }
+                }
+            }
             Text { text: root.status; color: #a1a1aa; wrap: word-wrap; accessible-role: text; }
+        }
         }
     }
 }
@@ -624,6 +666,15 @@ thread_local! {
     static POOL_NOTIFIER: std::cell::RefCell<Option<Notifier>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Voice state of the window to the presenter child (stdin `{"cmd":"voice",..}`, main.rs).
+fn voice_cmd(c: &mut Child, a: &App) {
+    use std::io::Write;
+    let v = json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down()});
+    if let Some(i) = c.stdin.as_mut() {
+        let _ = writeln!(i, "{v}");
+    }
+}
+
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
 fn start(server: &str, audio: &str, name: &str, src: Src, app: slint::Weak<App>) -> std::io::Result<Child> {
     let name = if name.is_empty() { "Transmissor" } else { name };
@@ -748,7 +799,8 @@ pub fn run(args: &Args) {
             }
             let Some(src) = src_of(a.get_source_index()) else { return };
             match start(&server, &audio, a.get_name().trim(), src, weak.clone()) {
-                Ok(c) => {
+                Ok(mut c) => {
+                    voice_cmd(&mut c, &a);
                     *child.borrow_mut() = Some(c);
                     a.set_starting(true);
                     a.set_status("Criando a sessão no servidor…".into());
@@ -758,6 +810,14 @@ pub fn run(args: &Args) {
         });
     }
 
+    {
+        let (child, weak) = (child.clone(), app.as_weak());
+        app.on_voice_changed(move || {
+            if let (Some(c), Some(a)) = (child.borrow_mut().as_mut(), weak.upgrade()) {
+                voice_cmd(c, &a);
+            }
+        });
+    }
     // swapchain: child HWND over the preview area, moved with the layout
     let mut timers = vec![];
     if mode == Render::Swapchain {
