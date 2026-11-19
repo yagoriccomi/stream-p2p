@@ -4,7 +4,9 @@
 // a live bitrate change and an encoder failure (recreate), each as the viewer's longest frame gap.
 //
 //   node e2e/native-1a.js [--rounds N] [--label s1a] [--viewer edge|firefox] [--profile 4d001f]
-//                         [--no-hw] [--screen] [--measure-ms 10000]
+//                         [--no-hw] [--screen] [--measure-ms 10000] [--codec h264|h265|av1|vp9|vp8]
+// --codec (slice 7): the presenter encodes that format (or falls back to H.264 with a notice);
+// measures 60 s by default and checks 0 freezes, longest gap <= 500 ms and the codec received.
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
@@ -16,6 +18,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
@@ -24,7 +27,7 @@ const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
-  'measure-ms': { type: 'string', default: '10000' }, relay: { type: 'boolean', default: false },
+  'measure-ms': { type: 'string' }, codec: { type: 'string' }, relay: { type: 'boolean', default: false },
   renew: { type: 'boolean', default: false },
 } });
 const TURN_BIN = process.env.NETSIM_TURN_BIN ?? path.join(homedir(), 'go', 'bin', 'simple.exe');
@@ -32,9 +35,12 @@ const TURN_PORT = 3478 + Math.floor(Math.random() * 400);
 if (opt.relay && !existsSync(TURN_BIN)) throw new Error(`TURN não encontrado em ${TURN_BIN}`);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
-const PORT = 3990 + Math.floor(Math.random() * 9);
+// Free port from the OS: the old 3990-3998 range collided with the other worktrees' harnesses
+// (server died with EADDRINUSE, seen as "timeout: servidor"). ponytail: tiny close-to-listen race.
+const PORT = await new Promise((r) => { const s = net.createServer().listen(0, () => { const p = s.address().port; s.close(() => r(p)); }); });
 const BASE = `http://localhost:${PORT}`;
-const MEASURE_MS = Number(opt['measure-ms']);
+const MEASURE_MS = Number(opt['measure-ms'] ?? (opt.codec ? 60_000 : 10_000));
+const MIME = { h264: 'video/H264', h265: 'video/H265', av1: 'video/AV1', vp9: 'video/VP9', vp8: 'video/VP8' };
 const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100, steadyGapMs: 500 };
 const BROWSER = opt.viewer === 'firefox' ? process.env.FIREFOX_PATH : process.env.CHROME_PATH ?? [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -113,8 +119,15 @@ async function round(n) {
   const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e'], { stdio: 'ignore', windowsHide: true }) : null;
   const iceEnv = opt.relay ? { TURN_URLS: `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
   const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT, ...iceEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
-  await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
-  const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth'])];
+  let serverErr = '';
+  server.stderr.on('data', (d) => { serverErr += d; });
+  const serverT0 = Date.now();
+  await withTimeout(new Promise((r, j) => {
+    server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r());
+    server.on('exit', (c) => j(new Error(`servidor saiu (${c}) na porta ${PORT}: ${serverErr.split('\n').find((l) => /Error/.test(l)) ?? serverErr}`)));
+  }), 10_000, 'servidor');
+  console.error(`[${opt.label}-${n}] servidor na porta ${PORT} em ${Date.now() - serverT0} ms`);
+  const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
   const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
@@ -225,13 +238,23 @@ async function round(n) {
     if (!(ns.recreates >= 1)) fail.push('falha repetida não recriou o encoder');
     if (!(result.afterFaults.framesSinceSteady > 0)) fail.push('vídeo parou depois das falhas');
     if (opt.profile !== '42e01f' && opt.viewer === 'firefox' && !ns.live.some((e) => e.event === 'fallback')) fail.push('sem fallback para 42e01f');
+    if (opt.codec) {
+      const want = ns.notice ? MIME.h264 : MIME[opt.codec];
+      if (!steady.codec?.startsWith(want)) fail.push(`codec ${steady.codec}, esperado ${want}`);
+      if (steady.freezes > 0) fail.push(`${steady.freezes} congelamentos`);
+      if (steady.maxFrameGap.maxGapMs > 500) fail.push(`maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
+    }
     if (opt['no-hw'] && !ns.software) fail.push('sem GPU não caiu para o MFT de software');
     result.failures = fail;
     mkdirSync(path.join(ROOT, 'e2e/bench/results'), { recursive: true });
     const file = path.join(ROOT, `e2e/bench/results/${opt.label}-${n}.json`);
     writeFileSync(file, `${JSON.stringify(result, null, 2)}\n`);
-    console.log(`[${result.label}] ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}; regime ${steady.freezes} congel., gap ${steady.maxFrameGap.maxGapMs} ms, perdidos ${steady.lost}; turn ${JSON.stringify(ns.turn)}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
+    console.log(`[${result.label}] ${steady.codec}${ns.notice ? ` (aviso: ${ns.notice})` : ''} ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}; regime ${steady.freezes} congel., gap ${steady.maxFrameGap.maxGapMs} ms, perdidos ${steady.lost}; turn ${JSON.stringify(ns.turn)}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
     return fail.length === 0;
+  } catch (e) {
+    // A timeout throws before the result file: keep the presenter log, or the failing step is blind.
+    console.error(`[${opt.label}-${n}] ${e.message}; log do nativo:\n  ${log.join('\n  ')}`);
+    throw e;
   } finally {
     await browser?.close().catch(() => {});
     nat.stdin.end();

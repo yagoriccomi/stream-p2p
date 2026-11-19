@@ -1,4 +1,4 @@
-//! One str0m peer per viewer: the presenter offers (video H.264 + audio Opus, both sendonly, the
+//! One str0m peer per viewer: the presenter offers (video in the formats this PC encodes + audio Opus, both sendonly, the
 //! same two m-lines as web/stream.js) and the viewer answers. Signaling payload as in the web:
 //! `{sdp:{type,sdp}, nid}` | `{candidate:{candidate,sdpMid,..}, nid}`.
 use std::net::{SocketAddr, UdpSocket};
@@ -6,12 +6,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
-use str0m::media::{Direction, MediaKind, Mid};
-use str0m::{Candidate, Rtc};
+use str0m::format::{Codec as RtpCodec, FormatParams};
+use str0m::media::{Direction, Frequency, MediaKind, Mid};
+use str0m::{Candidate, Rtc, RtcConfig};
 
-use crate::encode::Profile;
+use crate::encode::{Codec, Profile};
 
 pub const PT_H264: u8 = 102;
+const PT_H265: u8 = 104;
+const PT_AV1: u8 = 45;
+const PT_VP9: u8 = 98;
+const PT_VP8: u8 = 96;
 pub const PT_OPUS: u8 = 111; // str0m's enable_opus PT
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10); // web/stream.js connectDeadline
 const RECOVER_BASE: Duration = Duration::from_secs(1);
@@ -62,6 +67,7 @@ pub struct Peer {
     pub audio: Mid,
     pub nid: String,
     pub profile: Profile,
+    pub codec: Codec,
     pending: Option<SdpPendingOffer>,
     pub offered_at: Instant,
     pub connected: bool,
@@ -83,9 +89,13 @@ impl Peer {
     /// `relays`: TURN candidates ready now; a viewer offered before the allocation is ready gets
     /// them in the re-offer (needs_retry). ponytail: no trickle. SP2P_RELAY_ONLY drops the
     /// host candidate, to test the TURN path on one PC.
-    pub fn offer(id: &str, addr: SocketAddr, relays: &[Candidate], profile: Profile) -> (Peer, Value) {
+    /// `codec` is what the encoder makes; `offered` is what this PC encodes, announced in that
+    /// order after `codec` (the SDP announces only what the machine does [20]).
+    pub fn offer(id: &str, addr: SocketAddr, relays: &[Candidate], codec: Codec, profile: Profile, offered: &[Codec]) -> (Peer, Value) {
         let mut b = Rtc::builder().clear_codecs().enable_opus(true, false);
-        b.codec_config().add_h264(PT_H264.into(), Some((PT_H264 + 1).into()), true, profile.level_id());
+        for c in std::iter::once(codec).chain(offered.iter().copied().filter(|&c| c != codec)) {
+            add_codec(&mut b, c, profile);
+        }
         let mut rtc = b.build(Instant::now());
         if std::env::var("SP2P_RELAY_ONLY").is_err() {
             let _ = rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
@@ -99,7 +109,7 @@ impl Peer {
         let (offer, pending) = api.apply().expect("offer with media");
         let nid = nid();
         let data = json!({"sdp": {"type": "offer", "sdp": offer.to_sdp_string()}, "nid": nid});
-        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, relays: relays.to_vec() };
+        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, codec, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, relays: relays.to_vec() };
         (peer, data)
     }
 
@@ -122,7 +132,8 @@ impl Peer {
         }
         match SdpAnswer::from_sdp_string(text) {
             Ok(a) => match self.rtc.sdp_api().accept_answer(pending, a) {
-                Ok(()) => Answer::Ok,
+                Ok(()) if self.pt().is_some() => Answer::Ok,
+                Ok(()) => Answer::Refused(format!("espectador não decodifica {}", self.codec.label())),
                 Err(e) => Answer::Refused(format!("{e}")),
             },
             Err(e) => Answer::Refused(format!("{e}")),
@@ -150,6 +161,12 @@ impl Peer {
         !fresh.is_empty() && self.relays.iter().map(Candidate::addr).ne(fresh.iter().map(Candidate::addr))
     }
 
+    /// PT the viewer accepted for the encoder's format.
+    pub fn pt(&mut self) -> Option<str0m::media::Pt> {
+        let want = rtp_codec(self.codec);
+        self.rtc.writer(self.video)?.payload_params().find(|p| p.spec().codec == want).map(|p| p.pt())
+    }
+
     /// When to offer again: not connected 10 s after the offer, or the connection died.
     /// Backoff 1, 2, 4, 5 s like web/stream.js recover().
     pub fn needs_retry(&self, now: Instant) -> bool {
@@ -158,6 +175,29 @@ impl Peer {
         let backoff = RECOVER_MAX.min(RECOVER_BASE * 2u32.saturating_pow(self.tries.saturating_sub(1)));
         (dead || late) && (self.tries == 0 || now.duration_since(self.offered_at) >= backoff)
     }
+}
+
+fn rtp_codec(c: Codec) -> RtpCodec {
+    match c {
+        Codec::H264 => RtpCodec::H264,
+        Codec::H265 => RtpCodec::H265,
+        Codec::Av1 => RtpCodec::Av1,
+        Codec::Vp9 => RtpCodec::Vp9,
+        Codec::Vp8 => RtpCodec::Vp8,
+    }
+}
+
+/// str0m 0.25 packetizes all five (H.265 from Annex B NALs, AV1 from OBUs).
+fn add_codec(b: &mut RtcConfig, c: Codec, profile: Profile) {
+    let cc = b.codec_config();
+    let (pt, format) = match c {
+        Codec::H264 => return cc.add_h264(PT_H264.into(), Some((PT_H264 + 1).into()), true, profile.level_id()),
+        Codec::H265 => return cc.add_h265(PT_H265.into(), Some((PT_H265 + 1).into()), 1, 0, 93), // Main, level 3.1 like H.264
+        Codec::Av1 => (PT_AV1, FormatParams::default()),
+        Codec::Vp9 => (PT_VP9, FormatParams { profile_id: Some(0), ..Default::default() }),
+        Codec::Vp8 => (PT_VP8, FormatParams::default()),
+    };
+    cc.add_config(pt.into(), Some((pt + 1).into()), rtp_codec(c), Frequency::NINETY_KHZ, None, format);
 }
 
 /// The answer turned the video m-line down: port 0 (RFC 3264 §6).
@@ -186,7 +226,7 @@ mod tests {
 
     #[test]
     fn offer_has_video_and_audio_sendonly() {
-        let (_, data) = Peer::offer("v1", addr(), &[], Profile::ConstrainedBaseline);
+        let (_, data) = Peer::offer("v1", addr(), &[], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
         let sdp = data["sdp"]["sdp"].as_str().unwrap();
         assert!(sdp.contains("m=video") && sdp.contains("m=audio"));
         assert!(sdp.contains("profile-level-id=42e01f"));
@@ -196,7 +236,7 @@ mod tests {
 
     #[test]
     fn accepts_matching_answer() {
-        let (mut p, data) = Peer::offer("v1", addr(), &[], Profile::ConstrainedBaseline);
+        let (mut p, data) = Peer::offer("v1", addr(), &[], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
         let ans = answer_from(&data, 0x42e01f);
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": ans}, "nid": p.nid})), Answer::Ok));
     }
@@ -205,20 +245,32 @@ mod tests {
     /// a=ice-ufrag/pwd. The old presenter panicked here; now it is a refusal.
     #[test]
     fn firefox_like_rejection_is_a_refusal_not_a_panic() {
-        let (mut p, data) = Peer::offer("v1", addr(), &[], Profile::Main);
+        let (mut p, data) = Peer::offer("v1", addr(), &[], Codec::H264, Profile::Main, &[Codec::H264]);
         let ff = "v=0\r\no=mozilla...THIS_IS_SDPARTA-99.0 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 1\r\n\
                   m=video 0 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\na=inactive\r\na=mid:0\r\n\
                   m=audio 0 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=inactive\r\na=mid:1\r\n";
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": ff}, "nid": p.nid})), Answer::Refused(_)));
         // Garbage answers are refusals too, never panics.
-        let (mut p, _) = Peer::offer("v2", addr(), &[], Profile::Main);
+        let (mut p, _) = Peer::offer("v2", addr(), &[], Codec::H264, Profile::Main, &[Codec::H264]);
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": "v=0\r\n"}, "nid": p.nid})), Answer::Refused(_)));
         let _ = data;
     }
 
+    /// Only what the PC encodes, chosen format first; a viewer without it is a refusal.
+    #[test]
+    fn offer_order_and_unsupported_viewer() {
+        let (mut p, data) = Peer::offer("v1", addr(), &[], Codec::H265, Profile::ConstrainedBaseline, &[Codec::H264, Codec::H265]);
+        let sdp = data["sdp"]["sdp"].as_str().unwrap();
+        let m = sdp.lines().find(|l| l.starts_with("m=video")).unwrap();
+        assert!(m.contains(&format!("{PT_H265} {} {PT_H264}", PT_H265 + 1)), "{m}");
+        assert!(sdp.contains("H265/90000") && !sdp.contains("AV1") && !sdp.contains("VP8"));
+        let ans = answer_from(&data, 0x42e01f); // H.264-only viewer
+        assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": ans}, "nid": p.nid})), Answer::Refused(_)));
+    }
+
     #[test]
     fn stale_nid_and_bad_candidates_are_ignored() {
-        let (mut p, _) = Peer::offer("v1", addr(), &[], Profile::ConstrainedBaseline);
+        let (mut p, _) = Peer::offer("v1", addr(), &[], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
         assert!(matches!(p.signal(&json!({"sdp": {"type": "answer", "sdp": "x"}, "nid": "other"})), Answer::Stale));
         let mdns = json!({"candidate": {"candidate": "candidate:1 1 udp 2122260223 abc.local 5000 typ host", "sdpMid": "0"}, "nid": p.nid});
         assert!(matches!(p.signal(&mdns), Answer::Ok));
@@ -226,7 +278,7 @@ mod tests {
 
     #[test]
     fn retry_deadline_and_backoff() {
-        let (mut p, _) = Peer::offer("v1", addr(), &[], Profile::ConstrainedBaseline);
+        let (mut p, _) = Peer::offer("v1", addr(), &[], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
         let t = p.offered_at;
         assert!(!p.needs_retry(t + Duration::from_secs(9)));
         assert!(p.needs_retry(t + CONNECT_TIMEOUT));
@@ -237,7 +289,7 @@ mod tests {
     #[test]
     fn renew_swaps_relay_candidates() {
         let relay = |port| Candidate::relayed(([127, 0, 0, 1], port).into(), addr(), "udp").unwrap();
-        let (mut p, _) = Peer::offer("v1", addr(), &[relay(6000)], Profile::ConstrainedBaseline);
+        let (mut p, _) = Peer::offer("v1", addr(), &[relay(6000)], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
         assert!(!p.stale(&[relay(6000)]) && !p.stale(&[]), "same relay or none ready: keep");
         assert!(p.stale(&[relay(6001)]));
         let sig = p.renew(vec![relay(6001)]);

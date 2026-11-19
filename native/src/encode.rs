@@ -1,4 +1,4 @@
-//! H.264 encode through Media Foundation: the GPU's MFT (NVENC/AMF/QSV, async, D3D11 input) or,
+//! Video encode through Media Foundation. H.264: the GPU's MFT (NVENC/AMF/QSV, async, D3D11 input) or,
 //! as plan B, the Microsoft software MFT (sync, NV12 read back to system memory).
 #![allow(non_snake_case)]
 use std::mem::ManuallyDrop;
@@ -45,6 +45,100 @@ impl Profile {
     }
 }
 
+/// Video format. H.264 always works (software MFT as plan B); the rest only with a GPU MFT.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Codec {
+    H264,
+    H265,
+    Av1,
+    Vp9,
+    Vp8,
+}
+
+impl Codec {
+    pub const ALL: [Codec; 5] = [Codec::H264, Codec::H265, Codec::Av1, Codec::Vp9, Codec::Vp8];
+    pub fn parse(s: &str) -> Option<Codec> {
+        match s.to_ascii_lowercase().as_str() {
+            "h264" | "h.264" | "avc" => Some(Codec::H264),
+            "h265" | "h.265" | "hevc" => Some(Codec::H265),
+            "av1" => Some(Codec::Av1),
+            "vp9" => Some(Codec::Vp9),
+            "vp8" => Some(Codec::Vp8),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::H265 => "H.265",
+            Codec::Av1 => "AV1",
+            Codec::Vp9 => "VP9",
+            Codec::Vp8 => "VP8",
+        }
+    }
+    fn subtype(self) -> GUID {
+        match self {
+            Codec::H264 => MFVideoFormat_H264,
+            Codec::H265 => MFVideoFormat_HEVC,
+            Codec::Av1 => MFVideoFormat_AV1,
+            Codec::Vp9 => MFVideoFormat_VP90,
+            Codec::Vp8 => MFVideoFormat_VP80,
+        }
+    }
+}
+
+/// First hardware MFT (NV12 in, `codec` out) on this PC, with its friendly name.
+unsafe fn find_hw(codec: Codec) -> Result<Option<(IMFActivate, String)>> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: codec.subtype() };
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut n = 0u32;
+    MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, Some(&input), Some(&output), &mut list, &mut n)?;
+    let first = if n > 0 { (*list).clone() } else { None };
+    for i in 0..n as usize {
+        drop((*list.add(i)).take());
+    }
+    if !list.is_null() {
+        windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
+    }
+    Ok(first.map(|act| {
+        let mut pname = windows::core::PWSTR::null();
+        let mut len = 0u32;
+        let _ = act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pname, &mut len);
+        let name = pname.to_string().unwrap_or_default();
+        if !pname.is_null() {
+            windows::Win32::System::Com::CoTaskMemFree(Some(pname.0 as *const _));
+        }
+        (act, name)
+    }))
+}
+
+/// Startup probe: the formats this PC's GPU encodes (H.264 always: software MFT as plan B).
+pub fn probe() -> Vec<(Codec, String)> {
+    unsafe {
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        Codec::ALL
+            .into_iter()
+            .filter_map(|c| match find_hw(c) {
+                Ok(Some((_, name))) => Some((c, name)),
+                _ if c == Codec::H264 => Some((c, "software".into())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// What to encode given the user's `chosen` format and what this PC does, plus the notice for
+/// the UI/log when it falls back [a005#1]. ponytail: VP8/VP9 only with a GPU MFT (rare); libvpx
+/// needs vcpkg on MSVC, add it when a viewer needs VP8/VP9 from a PC without one.
+pub fn pick(chosen: Codec, available: &[Codec]) -> (Codec, Option<String>) {
+    if available.contains(&chosen) {
+        (chosen, None)
+    } else {
+        (Codec::H264, Some(format!("este PC não codifica {}; usando H.264", chosen.label())))
+    }
+}
+
 /// The MFT's 0x8000FFFF after a bitrate change [r13]; anything else unexpected from the MFT
 /// is handled the same way (drop the frame; if it repeats, recreate the encoder).
 pub const E_UNEXPECTED: HRESULT = HRESULT(0x8000FFFFu32 as i32);
@@ -84,12 +178,13 @@ fn media_type(sub: &GUID, w: u32, h: u32) -> Result<IMFMediaType> {
 pub struct Encoder {
     mft: IMFTransform,
     events: Option<IMFMediaEventGenerator>, // None: synchronous software MFT
-    codec: ICodecAPI,
+    api: ICodecAPI,
     ctx: ID3D11DeviceContext,
     staging: Option<ID3D11Texture2D>,
     provides_samples: bool,
     out_size: u32,
     pub name: String,
+    pub codec: Codec,
     pub software: bool,
     pub bitrate: u32,
 }
@@ -97,33 +192,15 @@ pub struct Encoder {
 impl Encoder {
     /// Hardware MFT on `device`'s adapter, or the software MFT. `test_no_hw` pretends this PC
     /// has no GPU encoder (exercises plan B in tests).
-    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, software: bool, profile: Profile, bitrate: u32, test_no_hw: bool) -> Result<Encoder> {
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bitrate: u32, test_no_hw: bool) -> Result<Encoder> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let (mft, events, name) = if software {
+            let (mft, events, name) = if software && codec == Codec::H264 {
                 let mft: IMFTransform = CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)?;
                 (mft, None, "Microsoft H264 Video Encoder MFT (software)".to_string())
             } else {
-                let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-                let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
-                let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-                let mut n = 0u32;
-                MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, Some(&input), Some(&output), &mut list, &mut n)?;
-                let first = if n > 0 && !test_no_hw { (*list).clone() } else { None };
-                for i in 0..n as usize {
-                    drop((*list.add(i)).take());
-                }
-                if !list.is_null() {
-                    windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
-                }
-                let act = first.ok_or_else(|| Error::new(MF_E_NOT_FOUND, "nenhum codificador H.264 na GPU"))?;
-                let mut pname = windows::core::PWSTR::null();
-                let mut len = 0u32;
-                let _ = act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pname, &mut len);
-                let name = pname.to_string().unwrap_or_default();
-                if !pname.is_null() {
-                    windows::Win32::System::Com::CoTaskMemFree(Some(pname.0 as *const _));
-                }
+                let found = if test_no_hw { None } else { find_hw(codec)? };
+                let (act, name) = found.ok_or_else(|| Error::new(MF_E_NOT_FOUND, format!("nenhum codificador {} na GPU", codec.label())))?;
                 let mft: IMFTransform = act.ActivateObject()?;
                 let attrs = mft.GetAttributes()?;
                 attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
@@ -138,28 +215,32 @@ impl Encoder {
                 (mft, Some(events), name)
             };
 
-            let codec: ICodecAPI = mft.cast()?;
-            let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &var_bool(true));
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_u32(eAVEncCommonRateControlMode_CBR.0 as u32));
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(bitrate));
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0));
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &var_u32(FPS * 10)); // GOP 10 s + keyframe on demand [ADR §2.5]
+            let api: ICodecAPI = mft.cast()?;
+            let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &var_bool(true));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_u32(eAVEncCommonRateControlMode_CBR.0 as u32));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(bitrate));
+            let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0));
+            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &var_u32(FPS * 10)); // GOP 10 s + keyframe on demand [ADR §2.5]
 
-            let ot = media_type(&MFVideoFormat_H264, w, h)?;
+            let ot = media_type(&codec.subtype(), w, h)?;
             ot.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            ot.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.mft().0 as u32)?;
+            match codec {
+                Codec::H264 => ot.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.mft().0 as u32)?,
+                Codec::H265 => ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)?,
+                _ => {}
+            }
             mft.SetOutputType(0, &ot, 0)?;
             mft.SetInputType(0, &media_type(&MFVideoFormat_NV12, w, h)?, 0)?;
             let info = mft.GetOutputStreamInfo(0)?;
             let provides_samples = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32) != 0;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Encoder { mft, events, codec, ctx: ctx.clone(), staging: None, provides_samples, out_size: info.cbSize.max(4 << 20), name, software, bitrate })
+            Ok(Encoder { mft, events, api, ctx: ctx.clone(), staging: None, provides_samples, out_size: info.cbSize.max(4 << 20), name, codec, software, bitrate })
         }
     }
 
     pub fn set_bitrate(&mut self, bps: u32) -> Result<()> {
-        unsafe { self.codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(bps))? };
+        unsafe { self.api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(bps))? };
         self.bitrate = bps;
         Ok(())
     }
@@ -261,7 +342,7 @@ impl Encoder {
 
     pub fn force_key(&self) {
         unsafe {
-            let _ = self.codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var_u32(1));
+            let _ = self.api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var_u32(1));
         }
     }
 }
@@ -307,6 +388,17 @@ mod tests {
         assert_eq!(Profile::parse("main").unwrap().level_id(), 0x4d001f);
         assert_eq!(Profile::parse("42e01f"), Some(Profile::ConstrainedBaseline));
         assert_eq!(Profile::parse("high"), None);
+    }
+
+    #[test]
+    fn codecs_and_fallback() {
+        assert_eq!(Codec::parse("HEVC"), Some(Codec::H265));
+        assert_eq!(Codec::parse("av1"), Some(Codec::Av1));
+        assert_eq!(Codec::parse("mpeg2"), None);
+        assert_eq!(pick(Codec::H265, &[Codec::H264, Codec::H265]), (Codec::H265, None));
+        let (c, why) = pick(Codec::Vp8, &[Codec::H264]);
+        assert_eq!((c, why.as_deref()), (Codec::H264, Some("este PC não codifica VP8; usando H.264")));
+        assert!(probe().iter().any(|(c, _)| *c == Codec::H264), "H.264 always (software MFT)");
     }
 
     #[test]
