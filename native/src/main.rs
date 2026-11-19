@@ -250,7 +250,26 @@ enum Source {
     Synth(Synth, Instant),
 }
 
+/// Output height for a target rate. Down below 2500/1000 kbps (NVENC at 1080p does not go under
+/// ~2 Mbps, so the BWE collapses); back up only 25% above the line (no flapping).
+fn rung(kbps: u32, cur: u32) -> u32 {
+    let up = |line: u32| if cur < MAX_H.min(if line == 2500 { 1080 } else { 720 }) { line * 5 / 4 } else { line };
+    if kbps < up(1000) { 540 } else if kbps < up(2500) { 720 } else { MAX_H }
+}
+
 impl Source {
+    /// Rebuilds the scaler (Screen) or the frame size (Synth) for a height cap.
+    fn scale(&mut self, max_h: u32) -> windows::core::Result<()> {
+        match self {
+            Source::Screen(s) => s.scale(max_h),
+            Source::Synth(s, _) => {
+                let (w, h) = capture::fit(MAX_W, MAX_H, max_h * 16 / 9, max_h);
+                *s = Synth::new(w, h);
+                Ok(())
+            }
+        }
+    }
+
     fn size(&self) -> (u32, u32) {
         match self {
             Source::Screen(s) => (s.w, s.h),
@@ -469,11 +488,13 @@ fn main() {
     let start_msg = |src: &str| json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": src, "latency": "auto"});
     // Paused (web video.setPaused): black frames on the same track, no renegotiation.
     let mut paused = false;
-    let black = {
+    let black_tex = |w: u32, h: u32| {
         let mut f = vec![16u8; (w * h) as usize]; // NV12 black: Y 16, UV 128
         f.resize((w * h * 3 / 2) as usize, 128);
         capture::tex(&device, w, h, DXGI_FORMAT_NV12, Some(&f)).expect("black frame")
     };
+    let mut black = black_tex(w, h);
+    let mut cap_h = MAX_H; // resolution rung (`rung`)
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut need_input = 0u32;
     let mut want_key = false;
@@ -794,6 +815,28 @@ fn main() {
                 let _ = enc.set_bitrate(kbps * 1000);
             }
             target_fps = fps;
+            let r = rung(kbps, cap_h);
+            if r != cap_h && retry.is_none() {
+                match source.scale(r) {
+                    Ok(()) => {
+                        cap_h = r;
+                        if source.size() != (w, h) {
+                            (w, h) = source.size();
+                            eprintln!("degrau: {kbps} kbps → {w}x{h}");
+                            black = black_tex(w, h);
+                            // Same reopen as a source switch; a fresh encoder starts on an IDR.
+                            match make_encoder(&device, &ctx, w, h, enc.codec, enc.software, profile, kbps * 1000) {
+                                Ok(e) => drop(std::mem::replace(&mut enc, e)),
+                                Err(e) => retry = Some(reopen_failed(&e, enc.codec, enc.software, Duration::ZERO)),
+                            }
+                            need_input = 0;
+                            fed_at.clear();
+                            want_key = true;
+                        }
+                    }
+                    Err(e) => eprintln!("degrau: escala falhou ({e})"),
+                }
+            }
         }
         let t0 = Instant::now();
         // Fewer frames for quality: the encoder only takes one every 1/target_fps.
@@ -1086,6 +1129,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rung_steps_down_and_up_with_hysteresis() {
+        use super::rung;
+        assert_eq!(rung(8000, 1080), 1080);
+        assert_eq!(rung(2400, 1080), 720);
+        assert_eq!(rung(900, 720), 540);
+        assert_eq!(rung(300, 1080), 540);
+        assert_eq!(rung(1100, 540), 540); // inside the band: stays
+        assert_eq!(rung(1300, 540), 720);
+        assert_eq!(rung(2600, 720), 720);
+        assert_eq!(rung(3200, 720), 1080);
+        assert_eq!(rung(1100, 720), 720);
+    }
     use super::*;
 
     fn args(v: &[&str]) -> Result<Args, String> {

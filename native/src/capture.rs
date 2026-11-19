@@ -99,6 +99,31 @@ pub struct Screen {
 /// A still screen is repeated at least this often.
 pub const REPEAT: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Scaler sw×sh → fit within MAX_W×max_h (16:9 rungs), BGRA input view on `bgra`.
+fn processor(vdev: &ID3D11VideoDevice, bgra: &ID3D11Texture2D, sw: u32, sh: u32, max_h: u32) -> Result<(u32, u32, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorInputView)> {
+    let (w, h) = fit(sw, sh, max_h * 16 / 9, max_h);
+    let cd = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        InputFrameRate: DXGI_RATIONAL { Numerator: FPS, Denominator: 1 },
+        InputWidth: sw,
+        InputHeight: sh,
+        OutputFrameRate: DXGI_RATIONAL { Numerator: FPS, Denominator: 1 },
+        OutputWidth: w,
+        OutputHeight: h,
+        Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+    };
+    let venum = unsafe { vdev.CreateVideoProcessorEnumerator(&cd)? };
+    let vp = unsafe { vdev.CreateVideoProcessor(&venum, 0)? };
+    let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: 0,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+    };
+    let mut iv = None;
+    unsafe { vdev.CreateVideoProcessorInputView(bgra, &venum, &ivd, Some(&mut iv))? };
+    Ok((w, h, venum, vp, iv.unwrap()))
+}
+
 impl Screen {
     pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, item: &GraphicsCaptureItem) -> Result<Screen> {
         let winrt = winrt_device(device)?;
@@ -110,33 +135,22 @@ impl Screen {
         let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 }); // 1 ms: no 60 Hz cap of its own
         session.StartCapture()?;
 
-        let (w, h) = fit(sw, sh, MAX_W, MAX_H);
         let vdev: ID3D11VideoDevice = device.cast()?;
         let vctx: ID3D11VideoContext = ctx.cast()?;
-        let cd = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: DXGI_RATIONAL { Numerator: FPS, Denominator: 1 },
-            InputWidth: sw,
-            InputHeight: sh,
-            OutputFrameRate: DXGI_RATIONAL { Numerator: FPS, Denominator: 1 },
-            OutputWidth: w,
-            OutputHeight: h,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-        };
-        let venum = unsafe { vdev.CreateVideoProcessorEnumerator(&cd)? };
-        let vp = unsafe { vdev.CreateVideoProcessor(&venum, 0)? };
         let bgra = tex(device, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, None)?;
-        let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
-        };
-        let mut iv = None;
-        unsafe { vdev.CreateVideoProcessorInputView(&bgra, &venum, &ivd, Some(&mut iv))? };
+        let (w, h, venum, vp, iv) = processor(&vdev, &bgra, sw, sh, MAX_H)?;
         eprintln!("captura: {sw}x{sh} → {w}x{h}");
-        Ok(Screen { pool, _session: session, device: device.clone(), ctx: ctx.clone(), vdev, vctx, vp, venum, bgra, input_view: iv.unwrap(), w, h, skipped: 0, last: None, last_at: std::time::Instant::now() })
+        Ok(Screen { pool, _session: session, device: device.clone(), ctx: ctx.clone(), vdev, vctx, vp, venum, bgra, input_view: iv, w, h, skipped: 0, last: None, last_at: std::time::Instant::now() })
     }
 
+    /// Output height cap (rung): the enumerator fixes the output size, so a new one is built.
+    pub fn scale(&mut self, max_h: u32) -> Result<()> {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.bgra.GetDesc(&mut d) };
+        let (w, h, venum, vp, iv) = processor(&self.vdev, &self.bgra, d.Width, d.Height, max_h)?;
+        (self.w, self.h, self.venum, self.vp, self.input_view, self.last) = (w, h, venum, vp, iv, None);
+        Ok(())
+    }
     /// Newest captured frame as NV12, if one arrived (older ones count as skipped), or the last
     /// one again when the screen is still for REPEAT or `key` asks for a picture now.
     /// `want` false: the encoder is busy, the frame is dropped.
