@@ -7,7 +7,9 @@
 // lateness (packet due out of its buffer to written to the child, sub-ms). Extra RAM: relay working set with its children minus before they joined.
 // Reconnection: the native child is killed and restarted with the same name (the server evicts the
 // ghost, no 409), then the relay is killed and the Chrome child must get video back.
-//   node e2e/native-3.js [--measure-ms 10000]
+//   node e2e/native-3.js [--measure-ms 10000] [--loss 0.5]
+// --loss N: the relay drops N % of what its parent sends (SP2P_TEST_LOSS); children must still get
+// >= 50 fps and send at most measureMs/500 + 1 keyframe requests each.
 // Results: e2e/bench/results/s3-1.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -17,10 +19,12 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
 
-const { values: opt } = parseArgs({ options: { 'measure-ms': { type: 'string', default: '10000' } } });
+const { values: opt } = parseArgs({ options: { 'measure-ms': { type: 'string', default: '10000' }, loss: { type: 'string', default: '0' } } });
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
 const MEASURE_MS = Number(opt['measure-ms']);
+const LOSS = Number(opt.loss);
+const MAX_PLIS = MEASURE_MS / 500 + 1;
 const LIMITS = { hopMs: 15, extraRamMB: 10, recoverS: 10 + 5 + 5 }; // deadline 10 s + backoff, plus signaling
 const BROWSER = process.env.CHROME_PATH ?? [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -37,8 +41,8 @@ const until = async (f, ms, what) => withTimeout((async () => { while (!(await f
 const memMB = (pid) => +(Number(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).WorkingSet64`], { encoding: 'utf8', windowsHide: true }).trim()) / 2 ** 20).toFixed(1);
 
 // A native process; stats() asks for its {"cmd":"stats"} line.
-function native(args, label) {
-  const p = spawn(BIN, ['--server', BASE, ...args], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+function native(args, label, env = {}) {
+  const p = spawn(BIN, ['--server', BASE, ...args], { cwd: ROOT, env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
   const waiting = [];
   let invite = null;
@@ -82,7 +86,7 @@ const webStats = (page) => page.evaluate(async () => {
   if (!pc) return null;
   const r = { parent: window.__app.video.parentId, jitterMs: window.__app.video.jitterMs };
   (await pc.getStats()).forEach((s) => {
-    if (s.type === 'inbound-rtp' && s.kind === 'video') Object.assign(r, { frames: s.framesDecoded ?? 0, w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond });
+    if (s.type === 'inbound-rtp' && s.kind === 'video') Object.assign(r, { frames: s.framesDecoded ?? 0, plis: s.pliCount ?? 0, w: s.frameWidth, h: s.frameHeight, fps: s.framesPerSecond });
     if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') r.rttMs = (s.currentRoundTripTime ?? 0) * 1000;
   });
   return r;
@@ -93,14 +97,14 @@ const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { 
 const profileDir = mkdtempSync(path.join(tmpdir(), 'sp2p-3-'));
 let browser = null;
 const fail = [];
-const result = { at: new Date().toISOString(), measureMs: MEASURE_MS, limits: LIMITS };
+const result = { at: new Date().toISOString(), measureMs: MEASURE_MS, lossPct: LOSS, limits: { ...LIMITS, childFps: 50, childPlis: MAX_PLIS } };
 try {
   await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
   const pres = native(['--name', 'Transmissor', '--synth', '--audio', 'tone', '--upload', '20'], 'pai');
   procs.push(pres);
   await until(() => pres.code(), 15_000, 'convite');
   const code = pres.code();
-  const relay = native(['--watch', code, '--name', 'Relay'], 'relay');
+  const relay = native(['--watch', code, '--name', 'Relay'], 'relay', LOSS > 0 ? { SP2P_TEST_LOSS: String(Math.round(100 / LOSS)) } : {});
   procs.push(relay);
   await until(async () => (await relay.stats()).fps >= 50, 30_000, 'relay a 60 fps');
   const direct = native(['--watch', code, '--name', 'Direto'], 'direto');
@@ -133,7 +137,7 @@ try {
   const [rs, ks, ds] = [await relay.stats(), await kid.stats(), await direct.stats()];
   const ramAfter = memMB(relay.p.pid);
   lat.sort((a, b) => a - b);
-  const chrome = { parentIsRelay: w1.parent !== null, fps: +((w1.frames - w0.frames) / (MEASURE_MS / 1000)).toFixed(1), res: `${w1.w}x${w1.h}`, rttMs: w1.rttMs, clockMs: lat.length ? { p50: lat[lat.length >> 1], p95: lat[Math.floor(lat.length * 0.95)] } : null };
+  const chrome = { parentIsRelay: w1.parent !== null, plis: w1.plis - w0.plis, fps: +((w1.frames - w0.frames) / (MEASURE_MS / 1000)).toFixed(1), res: `${w1.w}x${w1.h}`, rttMs: w1.rttMs, clockMs: lat.length ? { p50: lat[lat.length >> 1], p95: lat[Math.floor(lat.length * 0.95)] } : null };
   // Path without the buffers; the relay's child also waited in the relay's buffer.
   const path = (lat, buf) => lat - buf;
   const directPath = path(ds.latencyMs.median, ds.jitterMs);
@@ -141,11 +145,13 @@ try {
     chromeMs: chrome.clockMs ? +(path(chrome.clockMs.p50, w1.jitterMs) - rs.jitterMs - directPath).toFixed(1) : null };
   const hopMs = Math.max(hop.nativeMs, hop.chromeMs ?? 0);
   result.steady = { relay: { fps: rs.fps, latencyMs: rs.latencyMs, jitterMs: rs.jitterMs, ...rs.relay }, direct: { fps: ds.fps, latencyMs: ds.latencyMs, jitterMs: ds.jitterMs },
-    nativeChild: { fps: ks.fps, res: `${ks.w}x${ks.h}`, latencyMs: ks.latencyMs, jitterMs: ks.jitterMs, freezes: ks.freezes }, chrome: { ...chrome, jitterMs: w1.jitterMs }, hop, hopMs, ram: { before: ramBefore, after: ramAfter, extra: +(ramAfter - ramBefore).toFixed(1) } };
+    nativeChild: { fps: ks.fps, res: `${ks.w}x${ks.h}`, latencyMs: ks.latencyMs, jitterMs: ks.jitterMs, freezes: ks.freezes, plis: ks.plis }, chrome: { ...chrome, jitterMs: w1.jitterMs }, hop, hopMs, ram: { before: ramBefore, after: ramAfter, extra: +(ramAfter - ramBefore).toFixed(1) } };
   if (!(ds.fps >= 50)) fail.push(`espectador direto ${ds.fps} fps`);
   if (rs.relay.connected !== 2) fail.push(`relay com ${rs.relay.connected} filhos conectados`);
   if (!(chrome.fps >= 50)) fail.push(`Chrome ${chrome.fps} fps`);
   if (!(ks.fps >= 50)) fail.push(`filho nativo ${ks.fps} fps`);
+  if (!(ks.plis <= MAX_PLIS)) fail.push(`filho nativo pediu ${ks.plis} PLIs`);
+  if (!(chrome.plis <= MAX_PLIS)) fail.push(`Chrome pediu ${chrome.plis} PLIs`);
   if (!(hopMs < LIMITS.hopMs)) fail.push(`salto ${hopMs} ms`);
   if (!(ramAfter - ramBefore < LIMITS.extraRamMB)) fail.push(`RAM extra ${(ramAfter - ramBefore).toFixed(1)} MB`);
 
@@ -183,7 +189,7 @@ try {
   const s = result.steady;
   console.log(s ? `salto filho nativo ${s.hop.nativeMs} ms, Chrome ${s.hop.chromeMs} ms (buffer relay ${s.relay.jitterMs}, direto ${s.direct.jitterMs}, filho ${s.nativeChild.jitterMs}, Chrome ${s.chrome.jitterMs} ms; lat direto ${s.direct.latencyMs.median} ms; ` +
     `atraso do relay p50 ${s.relay.fwdMsP50} p95 ${s.relay.fwdMsP95} ms, RTT filhos ${s.relay.childRttMs}), RAM ${s.ram.before} → ${s.ram.after} MB (+${s.ram.extra}), ` +
-    `relay ${s.relay.fps} fps, filho nativo ${s.nativeChild.fps} fps lat ${s.nativeChild.latencyMs?.median} ms, Chrome ${s.chrome.fps} fps lat ${s.chrome.clockMs?.p50} ms, PLI de filhos ${s.relay.childPlis}` : 'sem medição');
+    `relay ${s.relay.fps} fps, filho nativo ${s.nativeChild.fps} fps lat ${s.nativeChild.latencyMs?.median} ms, Chrome ${s.chrome.fps} fps lat ${s.chrome.clockMs?.p50} ms, PLIs dos filhos: nativo ${s.nativeChild.plis}, Chrome ${s.chrome.plis} (repassados ${s.relay.childPlis}), perda no relay ${LOSS} %` : 'sem medição');
   if (result.reconnect) console.log(`reconexão: filho nativo ${result.reconnect.nativeChildRestartS} s; sem relay: Chrome ${result.reconnect.chromeAfterRelayDiesS} s, nativo ${result.reconnect.nativeChildAfterRelayDiesS} s`);
   console.log(fail.length ? `FALHOU: ${fail.join('; ')}` : 'OK');
   await browser?.close().catch(() => {});

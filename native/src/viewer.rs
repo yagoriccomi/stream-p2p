@@ -337,6 +337,30 @@ struct Up {
     video: Option<Mid>,
     audio: Option<Mid>,
     seq: [Option<SeqNo>; 2], // last extended sequence number seen (video, audio)
+    seen: Seen,              // video sequence numbers already forwarded (main or RTX)
+}
+
+/// Strips the RTX header (RFC 4588): (original sequence number, payload). None for padding.
+pub fn un_rtx(data: &[u8]) -> Option<(u16, &[u8])> {
+    (data.len() > 2).then(|| (u16::from_be_bytes([data[0], data[1]]), &data[2..]))
+}
+
+/// The last SEEN_N extended sequence numbers, by slot: a resend of one already seen is a dupe.
+const SEEN_N: usize = 4096;
+pub struct Seen(Box<[u64; SEEN_N]>);
+
+impl Default for Seen {
+    fn default() -> Self {
+        Seen(Box::new([u64::MAX; SEEN_N]))
+    }
+}
+
+impl Seen {
+    /// false when `seq` was already inserted.
+    pub fn insert(&mut self, seq: SeqNo) -> bool {
+        let slot = &mut self.0[*seq as usize % SEEN_N];
+        std::mem::replace(slot, *seq) != *seq
+    }
 }
 
 #[derive(Default)]
@@ -509,7 +533,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                         match answer {
                             Ok((rtc, a)) => {
                                 signaling.send(json!({"type": "signal", "to": from, "data": {"sdp": {"type": "answer", "sdp": a}, "nid": nid}}));
-                                up = Some(Up { rtc, from: from.into(), nid: nid.into(), video: None, audio: None, seq: [None; 2] });
+                                up = Some(Up { rtc, from: from.into(), nid: nid.into(), video: None, audio: None, seq: [None; 2], seen: Seen::default() });
                                 (vsr, asr, v_off, need_key) = (None, None, None, true);
                                 vj.clear();
                                 aj.clear();
@@ -573,14 +597,28 @@ pub fn run(server: &str, code: &str, name: &str) {
                     // The relay: each RTP packet as it arrives (after SRTP and dedupe), to every child.
                     // ponytail: str0m's raw-packet tap copies each packet once more (~1 MB/s at
                     // 8 Mbps); RTP mode upstream would need our own depacketizer for the viewer.
-                    // Packets the parent resends over RTX are not forwarded: a child NACKs us and
-                    // gets them from our send history, or freezes until a keyframe.
+                    // Packets the parent resends over RTX (our NACKs) are unwrapped to their original
+                    // SSRC/seq and forwarded too, once: children behind a lossy parent hop would
+                    // otherwise freeze until a keyframe.
                     Ok(Output::Event(Event::RawPacket(p))) => {
-                        let RawPacket::RtpRx(h, data) = *p else { continue };
-                        let Some(mid) = u.rtc.direct_api().stream_rx(&h.ssrc).map(|s| s.mid()) else { continue };
+                        let RawPacket::RtpRx(mut h, mut data) = *p else { continue };
+                        let mid = match u.rtc.direct_api().stream_rx(&h.ssrc).map(|s| s.mid()) {
+                            Some(m) => m,
+                            None => {
+                                // The tap sees RTX before str0m unwraps it: keyed by the repair SSRC.
+                                let Some(v) = u.video else { continue };
+                                let Some(main) = u.rtc.direct_api().stream_rx_by_mid(v, None).filter(|s| s.rtx() == Some(h.ssrc)).map(|s| s.ssrc()) else { continue };
+                                let Some((osn, body)) = un_rtx(&data) else { continue }; // padding probe
+                                (h.ssrc, h.sequence_number, data) = (main, osn, body.to_vec());
+                                v
+                            }
+                        };
                         let (pt, i) = if Some(mid) == u.video { (PT_H264, 0) } else if Some(mid) == u.audio { (PT_OPUS, 1) } else { continue };
                         let seq = h.sequence_number(u.seq[i]);
-                        u.seq[i] = Some(seq);
+                        u.seq[i] = u.seq[i].max(Some(seq));
+                        if i == 0 && !u.seen.insert(seq) {
+                            continue; // already forwarded: a repeated resend
+                        }
                         if kids.is_empty() {
                             continue;
                         }
@@ -837,6 +875,16 @@ pub fn run(server: &str, code: &str, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtx_unwrapped_and_forwarded_once() {
+        assert_eq!(un_rtx(&[0x12, 0x34, 9, 8]), Some((0x1234, &[9u8, 8][..])));
+        assert_eq!(un_rtx(&[0x12, 0x34]), None); // padding probe
+        let mut s = Seen::default();
+        assert!(s.insert(7.into()));
+        assert!(!s.insert(7.into()), "the RTX copy of a packet already forwarded");
+        assert!(s.insert(((SEEN_N + 7) as u64).into()), "a later lap reuses the slot");
+    }
 
     #[test]
     fn jitter_holds_target_after_fastest_arrival() {
