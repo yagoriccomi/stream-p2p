@@ -1055,7 +1055,7 @@ fn render_people(a: &App) {
     a.set_people(std::rc::Rc::new(slint::VecModel::from(rows)).into());
 }
 
-/// ponytail: redrawn per session snapshot only; an expired grant shows "Transmitir agora" until the next one.
+/// Redrawn per session snapshot and once a second, so an expired grant drops on its own.
 fn render_turn(a: &App) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let t = SESSION.with(|s| {
@@ -1520,6 +1520,17 @@ pub fn run(args: &Args) {
                 unsafe {
                     let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
+            }
+        });
+        timers.push(t);
+    }
+
+    {
+        let t = slint::Timer::default();
+        let weak = app.as_weak();
+        t.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            if let Some(a) = weak.upgrade() {
+                render_turn(&a);
             }
         });
         timers.push(t);
