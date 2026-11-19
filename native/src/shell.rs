@@ -247,7 +247,7 @@ fn remote(app: &App, r: Remote) {
         }
         Remote::StopStream | Remote::Leave if app.get_live() || app.get_starting() => app.invoke_toggle(),
         Remote::StopStream | Remote::Leave => {}
-        Remote::Mute => eprintln!("mic: o app nativo ainda não tem voz"), // ponytail: voice slice wires this
+        Remote::Mute => crate::ui::toggle_mic(app),
         Remote::CopyInvite => {
             let invite = app.get_invite();
             // ponytail: Windows' clip.exe instead of the clipboard API; the invite is ASCII.

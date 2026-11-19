@@ -962,9 +962,7 @@ fn voice_cmd(c: &mut Child, a: &App) {
 }
 
 /// "Silenciar mic" of the tray: same as the M key / mic button, so the child gets `{"cmd":"voice","mic"}`
-/// and the server `{"type":"mic"}`. ponytail: the tray is slice 9 (shell.rs, not in this base); on
-/// merge, its `Remote::Mute` arm calls this instead of the "ainda não tem voz" log line.
-#[allow(dead_code)]
+/// and the server `{"type":"mic"}`. Called by the tray's `Remote::Mute` (shell.rs).
 pub fn toggle_mic(a: &App) {
     a.set_mic_on(!a.get_mic_on());
     a.invoke_voice_changed();
