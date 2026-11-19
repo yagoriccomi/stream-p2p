@@ -32,6 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::decode::{Decoder, Frame};
 use crate::net::{Answer, Peer, PT_H264, PT_OPUS};
+use crate::encode::Codec;
+use str0m::format::Codec as RtpCodec;
 
 const PLI_GAP: f64 = 0.5; // at most one keyframe request per 500 ms
 const RESET_S: f64 = 1.0; // arrival-minus-media time jumping this much is a new stream
@@ -366,10 +368,14 @@ pub fn run(server: &str, code: &str, name: &str) {
     let t0 = Instant::now();
     let secs = |i: Instant| i.duration_since(t0).as_secs_f64();
     let (d11, c11) = crate::d3d();
-    let mut dec = Decoder::new(&d11).unwrap_or_else(|e| {
+    let mut dec = Decoder::new(&d11, Codec::H264).unwrap_or_else(|e| {
         eprintln!("erro: decodificador H.264 na GPU: {e}");
         std::process::exit(1);
     });
+    // The answer announces only what this PC decodes; VP8/VP9 are not announced (ponytail: no
+    // libvpx), so the presenter falls back to H.264 [20].
+    let decodes = Decoder::probe(&d11);
+    eprintln!("decodifica: {}", decodes.iter().map(|c| c.label()).collect::<Vec<_>>().join(", "));
     let mut screen = Screen::new(&d11, &c11, &format!("Stream P2P · Assistindo {code}")).unwrap_or_else(|e| {
         eprintln!("erro: janela de vídeo: {e}");
         std::process::exit(1);
@@ -493,7 +499,9 @@ pub fn run(server: &str, code: &str, name: &str) {
                     if let Some(sdp) = data["sdp"]["sdp"].as_str().filter(|_| data["sdp"]["type"] == "offer") {
                         // A new offer (first, re-parent or the parent's recover) replaces the link.
                         let answer = SdpOffer::from_sdp_string(sdp).map_err(|e| e.to_string()).and_then(|o| {
-                            let mut rtc = Rtc::builder().enable_raw_packets(true).clear_codecs().enable_opus(true, false).enable_h264(true).set_stats_interval(Some(Duration::from_secs(2))).build(Instant::now());
+                            let b = Rtc::builder().enable_raw_packets(true).clear_codecs().enable_opus(true, false).enable_h264(true);
+                            let b = b.enable_h265(decodes.contains(&Codec::H265)).enable_av1(decodes.contains(&Codec::Av1));
+                            let mut rtc = b.set_stats_interval(Some(Duration::from_secs(2))).build(Instant::now());
                             rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
                             let a = rtc.sdp_api().accept_offer(o).map_err(|e| e.to_string())?;
                             Ok((rtc, a.to_sdp_string()))
@@ -585,6 +593,22 @@ pub fn run(server: &str, code: &str, name: &str) {
                         let sr = d.last_sender_info.map(|s| (s.ntp_time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(), s.rtp_time.numer()));
                         let arrival = secs(d.network_time);
                         if Some(d.mid) == u.video {
+                            let codec = match d.params.spec().codec {
+                                RtpCodec::H265 => Codec::H265,
+                                RtpCodec::Av1 => Codec::Av1,
+                                _ => Codec::H264,
+                            };
+                            if codec != dec.codec {
+                                match Decoder::new(&d11, codec) {
+                                    Ok(n) => {
+                                        eprintln!("vídeo: formato {}", codec.label());
+                                        dec = n;
+                                        need_key = true;
+                                    }
+                                    // Should not happen (the answer announces only what probe opened).
+                                    Err(e) => eprintln!("aviso: este PC não decodifica {} ({e})", codec.label()),
+                                }
+                            }
                             vsr = sr.or(vsr);
                             let key = d.is_keyframe();
                             vj.push(arrival, d.time.as_seconds(), jitter_ms / 1000.0, Au { data: d.data, rtp: d.time.numer(), key, contiguous: d.contiguous });
@@ -791,7 +815,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                 let mut fwd = s.fwd_ms;
                 let rms = if s.samples > 0 { (s.sumsq / s.samples as f64).sqrt() } else { 0.0 };
                 crate::out(json!({
-                    "fps": (s.presents as f64 / secs * 10.0).round() / 10.0, "w": size.0, "h": size.1,
+                    "fps": (s.presents as f64 / secs * 10.0).round() / 10.0, "w": size.0, "h": size.1, "codec": dec.codec.label(),
                     "latencyMs": {"median": pct(&mut lat, 50), "p95": pct(&mut lat, 95), "samples": lat.len(), "vsyncMiss": s.vsync_miss},
                     "freezes": s.freezes, "maxGapMs": s.max_gap_ms.round(), "plis": s.plis, "keyframes": s.keys, "dropped": s.dropped, "decodeErrors": s.decode_errors,
                     "jitterMs": jitter_ms, "workingSetMB": (crate::ui::working_set_mb() * 10.0).round() / 10.0,

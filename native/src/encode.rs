@@ -76,7 +76,7 @@ impl Codec {
             Codec::Vp8 => "VP8",
         }
     }
-    fn subtype(self) -> GUID {
+    pub(crate) fn subtype(self) -> GUID {
         match self {
             Codec::H264 => MFVideoFormat_H264,
             Codec::H265 => MFVideoFormat_HEVC,
