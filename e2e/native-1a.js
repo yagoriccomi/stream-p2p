@@ -67,7 +67,7 @@ const PORT = await new Promise((r) => { const s = net.createServer().listen(0, (
 const BASE = `http://localhost:${PORT}`;
 const MEASURE_MS = Number(opt['measure-ms'] ?? (opt.codec ? 60_000 : 10_000));
 const MIME = { h264: 'video/H264', h265: 'video/H265', av1: 'video/AV1', vp9: 'video/VP9', vp8: 'video/VP8' };
-const CAP_KBPS = 4000; // the HW encoder overshoots ~2x at 1080p60 under 2 Mbps (no resize yet)
+const CAP_KBPS = Number(process.env.CAP_KBPS ?? 4000); // the HW encoder overshoots ~2x at 1080p60 under 2 Mbps (no resize yet)
 const CAP_SLACK = 1.5; // the BWE probes up to ~25% past the link; 6000 still proves it left the 8000 start
 const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100, steadyGapMs: 500 };
 const BROWSER = opt.viewer === 'firefox' ? process.env.FIREFOX_PATH : process.env.CHROME_PATH ?? [
@@ -162,7 +162,8 @@ async function round(n) {
   const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_NO_HW_ENCODER: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}), ...(opt['turn-down'] ? { SP2P_TURN_FAIL: 'all' } : {}), ...(opt['relay-tls'] ? { SP2P_TURN_FAIL: 'udp,tcp', SP2P_TEST_TURN_CA: path.join(ROOT, `${TLS_CERT}.crt`) } : {}), ...(opt['audio-denied'] ? { SP2P_AUDIO_FAIL: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
-  nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
+  let errPartial = ''; // a line can arrive split across chunks: keep the tail until its newline
+  nat.stderr.on('data', (d) => { const lines = (errPartial + d).split(/\r?\n/); errPartial = lines.pop(); log.push(...lines.filter(Boolean)); });
   let invite = null;
   const warnings = [];
   const waiting = [];
@@ -296,7 +297,7 @@ async function round(n) {
       nat.stdin.write(`${JSON.stringify({ cmd: 'priority', value })}
 `);
       const trace = [];
-      for (let i = 0; i < 6; i++) { await sleep(1000); const x = await natStats(); trace.push([x.bweKbps, Math.round(x.bitrate / 1000), x.targetFps]); }
+      for (let i = 0; i < 6; i++) { await sleep(1000); const x = await natStats(); trace.push([x.bweKbps, Math.round(x.bitrate / 1000), x.targetFps, maxGap(await page.evaluate(() => window.__frames), Date.now() - 1000, Date.now()).frames]); }
       const t = Date.now();
       await sleep(3000);
       const s = await natStats();
