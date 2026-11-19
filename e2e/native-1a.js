@@ -67,7 +67,7 @@ const PORT = await new Promise((r) => { const s = net.createServer().listen(0, (
 const BASE = `http://localhost:${PORT}`;
 const MEASURE_MS = Number(opt['measure-ms'] ?? (opt.codec ? 60_000 : 10_000));
 const MIME = { h264: 'video/H264', h265: 'video/H265', av1: 'video/AV1', vp9: 'video/VP9', vp8: 'video/VP8' };
-const CAP_KBPS = 4000; // the HW encoder overshoots ~2x at 1080p60 under 2 Mbps (no resize yet)
+const CAP_KBPS = Number(process.env.CAP_KBPS ?? 4000); // the HW encoder overshoots ~2x at 1080p60 under 2 Mbps (no resize yet)
 const CAP_SLACK = 1.5; // the BWE probes up to ~25% past the link; 6000 still proves it left the 8000 start
 const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100, steadyGapMs: 500 };
 const BROWSER = opt.viewer === 'firefox' ? process.env.FIREFOX_PATH : process.env.CHROME_PATH ?? [
