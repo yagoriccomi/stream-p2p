@@ -431,6 +431,7 @@ pub fn run(server: &str, code: &str, name: &str) {
     let t0 = Instant::now();
     let secs = |i: Instant| i.duration_since(t0).as_secs_f64();
     let (d11, c11) = crate::d3d();
+    let mut got_video = false;
     let mut dec = Decoder::new(&d11, Codec::H264).unwrap_or_else(|e| {
         eprintln!("erro: decodificador H.264 na GPU: {e}");
         std::process::exit(1);
@@ -727,6 +728,10 @@ pub fn run(server: &str, code: &str, name: &str) {
                                 match Decoder::new(&d11, codec) {
                                     Ok(n) => {
                                         eprintln!("vídeo: formato {}", codec.label());
+                                        // Mid-stream switch = the presenter's encoder fell back [ADR §2.9]; tell the viewer.
+                                        if got_video {
+                                            crate::notice(&format!("A transmissão mudou para {} (o PC de quem transmite trocou de formato).", codec.label()));
+                                        }
                                         dec = n;
                                         need_key = true;
                                     }
@@ -734,6 +739,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                                     Err(e) => eprintln!("aviso: este PC não decodifica {} ({e})", codec.label()),
                                 }
                             }
+                            got_video = true;
                             vsr = sr.or(vsr);
                             let key = d.is_keyframe();
                             vj.push(arrival, d.time.as_seconds(), jitter_ms / 1000.0, Au { data: d.data, rtp: d.time.numer(), key, contiguous: d.contiguous });
