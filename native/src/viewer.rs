@@ -1161,7 +1161,7 @@ mod tests {
                 0x42e01f => Profile::ConstrainedBaseline,
                 0x42001f => Profile::Baseline,
                 _ => Profile::Main,
-            }, &[Codec::H264]);
+            }, &[Codec::H264], None);
             let mut rtc = Rtc::builder().clear_codecs().enable_opus(true, false).enable_h264(true).build(Instant::now());
             rtc.add_local_candidate(Candidate::host("127.0.0.1:5001".parse().unwrap(), "udp").unwrap());
             let o = SdpOffer::from_sdp_string(offer["sdp"]["sdp"].as_str().unwrap()).unwrap();

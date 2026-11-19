@@ -30,6 +30,10 @@
 // the "servidor de apoio" warning, a diagnostic without the credential, and recover on heal + retry.
 // --audio-denied: --audio system with SP2P_AUDIO_FAIL=1. Warning, video keeps flowing, and system
 // audio starts after heal (backoff retry).
+// --priority (slice 15a): uplink capped at CAP_KBPS ({"cmd":"cap"} drops what leaves the socket above it);
+//   str0m's real estimate must follow, and quality must drop the viewer's fps, fps must keep it.
+// --switch (slice 15a): live source switch synth → monitor → synth through stdin; each must
+// succeed with the same viewer connected and the video back in <= 2 s.
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -42,7 +46,7 @@ import puppeteer from 'puppeteer-core';
 const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
-  'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
+  switch: { type: 'boolean', default: false }, priority: { type: 'boolean', default: false }, 'no-bwe': { type: 'boolean', default: false }, 'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
   'measure-ms': { type: 'string' }, codec: { type: 'string' }, fallback: { type: 'boolean', default: false }, relay: { type: 'boolean', default: false },
   renew: { type: 'boolean', default: false }, 'relay-tcp': { type: 'boolean', default: false }, 'relay-tls': { type: 'boolean', default: false },
   'turn-down': { type: 'boolean', default: false }, 'audio-denied': { type: 'boolean', default: false },
@@ -63,6 +67,8 @@ const PORT = await new Promise((r) => { const s = net.createServer().listen(0, (
 const BASE = `http://localhost:${PORT}`;
 const MEASURE_MS = Number(opt['measure-ms'] ?? (opt.codec ? 60_000 : 10_000));
 const MIME = { h264: 'video/H264', h265: 'video/H265', av1: 'video/AV1', vp9: 'video/VP9', vp8: 'video/VP8' };
+const CAP_KBPS = 4000; // the HW encoder overshoots ~2x at 1080p60 under 2 Mbps (no resize yet)
+const CAP_SLACK = 1.5; // the BWE probes up to ~25% past the link; 6000 still proves it left the 8000 start
 const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100, steadyGapMs: 500 };
 const BROWSER = opt.viewer === 'firefox' ? process.env.FIREFOX_PATH : process.env.CHROME_PATH ?? [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -152,7 +158,7 @@ async function round(n) {
     server.on('exit', (c) => j(new Error(`servidor saiu (${c}) na porta ${PORT}: ${serverErr.split('\n').find((l) => /Error/.test(l)) ?? serverErr}`)));
   }), 10_000, 'servidor');
   console.error(`[${opt.label}-${n}] servidor na porta ${PORT} em ${Date.now() - serverT0} ms`);
-  const args = ['--server', BASE, '--name', 'Nativo', '--audio', opt['audio-denied'] ? 'system' : 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
+  const args = ['--server', BASE, '--name', 'Nativo', '--audio', opt['audio-denied'] ? 'system' : 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : []), ...(opt['no-bwe'] ? ['--no-bwe'] : [])];
   const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_NO_HW_ENCODER: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}), ...(opt['turn-down'] ? { SP2P_TURN_FAIL: 'all' } : {}), ...(opt['relay-tls'] ? { SP2P_TURN_FAIL: 'udp,tcp', SP2P_TEST_TURN_CA: path.join(ROOT, `${TLS_CERT}.crt`) } : {}), ...(opt['audio-denied'] ? { SP2P_AUDIO_FAIL: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
@@ -273,6 +279,32 @@ async function round(n) {
       const s = await natStats();
       fallback.push({ codec: s.codec, software: s.software, warning: warnings.at(-1), viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
     }
+    // ── live source switch: synth → monitor 0 → synth, same viewer ──
+    const switches = [];
+    for (const cmd of opt.switch ? [{ cmd: 'source', monitor: 0 }, { cmd: 'source', synth: true }] : []) {
+      const at = Date.now();
+      nat.stdin.write(`${JSON.stringify(cmd)}\n`);
+      await sleep(3000);
+      const ev = (await natStats()).live.filter((e) => e.cmd === 'source').at(-1);
+      switches.push({ to: cmd.monitor ?? 'synth', ev, viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
+    }
+    // ── priority under a real tight link (CAP_KBPS uplink, no estimate override), quality vs fps ──
+    const priorities = [];
+    if (opt.priority) nat.stdin.write(`${JSON.stringify({ cmd: 'cap', kbps: CAP_KBPS })}
+`);
+    for (const value of opt.priority ? ['quality', 'fps'] : []) {
+      nat.stdin.write(`${JSON.stringify({ cmd: 'priority', value })}
+`);
+      const trace = [];
+      for (let i = 0; i < 6; i++) { await sleep(1000); const x = await natStats(); trace.push([x.bweKbps, Math.round(x.bitrate / 1000), x.targetFps]); }
+      const t = Date.now();
+      await sleep(3000);
+      const s = await natStats();
+      priorities.push({ value, targetFps: s.targetFps, bitrate: s.bitrate, bweKbps: s.bweKbps, trace, viewerFps: maxGap(await page.evaluate(() => window.__frames), t, t + 3000).frames / 3 });
+    }
+    if (opt.priority) nat.stdin.write(`${JSON.stringify({ cmd: 'cap', kbps: 0 })}
+${JSON.stringify({ cmd: 'priority', value: 'balanced' })}
+`);
     const after = await rtpStats(page);
     if (opt['audio-denied']) {
       outage.sourceWhileDenied = (await natStats()).audioSource;
@@ -286,7 +318,7 @@ async function round(n) {
     const result = {
       label: `${opt.label}-${n}`, at: new Date().toISOString(), viewer: `${opt.viewer} ${browserVersion}`,
       source: opt.screen ? 'monitor (WGC)' : 'synth 1080p60 + relógio', offeredProfile: opt.profile, noHw: opt['no-hw'],
-      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, warnings,
+      measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, switches, priorities, warnings,
       afterFaults: { resolution: `${after.video.w}x${after.video.h}`, framesSinceSteady, codec: after.video.codec },
       presenterStats: ns, presenterLog: log, outage,
     };
@@ -330,6 +362,15 @@ async function round(n) {
       if (!opt.fallback && !steady.codec?.startsWith(ns.notice ? MIME.h264 : MIME[opt.codec])) fail.push(`codec ${steady.codec}`);
       if (steady.freezes > 0) fail.push(`${steady.freezes} congelamentos`);
       if (steady.maxFrameGap.maxGapMs > 500) fail.push(`maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
+    }
+    const [pq, pf] = priorities;
+    if (pq && !(pq.targetFps < 40 && pq.viewerFps < 40 && pq.bitrate <= CAP_KBPS * 1000 * CAP_SLACK)) fail.push(`prioridade qualidade: ${pq.viewerFps} fps, ${pq.bitrate} bps`);
+    // fps: the sender keeps 60; what reaches the viewer dips when the BWE probes past the link and the
+    // queue drops, so only demand it clearly beat quality.
+    if (pf && !(pf.targetFps >= 50 && pf.viewerFps > (pq?.viewerFps ?? 0) + 10 && pf.bitrate <= CAP_KBPS * 1000 * CAP_SLACK)) fail.push(`prioridade fps: ${pf.viewerFps} fps, ${pf.bitrate} bps`);
+    for (const s of switches) {
+      if (!s.ev?.ok) fail.push(`troca para ${s.to}: ${s.ev?.error ?? 'sem evento'}`);
+      if (s.viewer.maxGapMs > 2000) fail.push(`troca para ${s.to}: vídeo parado ${s.viewer.maxGapMs} ms`);
     }
     for (const f of fallback) if (f.viewer.maxGapMs > 2000) fail.push(`recriação (${f.codec}${f.software ? ' software' : ''}): vídeo parado ${f.viewer.maxGapMs} ms`);
     if (opt.fallback && !(ns.software && ns.codec === 'H.264')) fail.push(`falhas repetidas sem plano B (${ns.codec}${ns.software ? ' software' : ''})`);

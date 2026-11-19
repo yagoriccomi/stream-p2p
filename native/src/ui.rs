@@ -8,7 +8,7 @@
 //!   swapchain      : own DXGI flip swap chain on a child HWND over the preview area; Slint only
 //!                    redraws when the UI itself changes.
 //! `--bench <s>`: after 3 s of warm-up, prints {"cpuCorePct", "workingSetMB", ...} and quits.
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -94,6 +94,55 @@ slint::slint! {
         Text { text: root.text; color: #ffffff; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
     }
 
+    export struct AudioApp { name: string, uses: string, on: bool }
+
+    // Same look as the web's .switch: label left, 44×26 track, violet when on.
+    component AppSwitch inherits Rectangle {
+        in property <string> name;
+        in property <string> uses;
+        in property <bool> on;
+        callback toggled(bool);
+        height: 40px;
+        border-radius: 12px;
+        border-width: fs.has-focus ? 2px : 0px;
+        border-color: #cc99ff;
+        accessible-role: switch;
+        accessible-label: root.name;
+        accessible-description: root.uses;
+        accessible-checkable: true;
+        accessible-checked: root.on;
+        accessible-action-default => { root.toggled(!root.on); }
+        fs := FocusScope {
+            key-pressed(e) => {
+                if (e.text == " " || e.text == "\n") { root.toggled(!root.on); return accept; }
+                reject
+            }
+        }
+        ta := TouchArea { clicked => { fs.focus(); root.toggled(!root.on); } }
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 8px;
+            Text { text: root.name; color: #f2f2f4; vertical-alignment: center; }
+            Text { text: root.uses; color: #a1a1aa; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+            Rectangle {
+                width: 44px;
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 13px;
+                background: root.on ? #7f00ff : #52525b;
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: #ffffff;
+                    x: root.on ? 21px : 3px;
+                    animate x { duration: 120ms; }
+                }
+            }
+        }
+    }
+
     export component App inherits Window {
         title: "Stream P2P · Transmitir";
         background: #0a0a0b;
@@ -127,6 +176,15 @@ slint::slint! {
         callback send-chat();
         callback rename();
         callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban", target id
+        in property <bool> show-apps;
+        in property <[AudioApp]> apps;
+        callback app-toggled(string, bool);
+        in-out property <int> priority-index: 1;
+        in property <string> upload-text: "Ainda não medido. Clique em Medir antes de transmitir.";
+        in property <bool> measuring;
+        in property <bool> measured;
+        callback measure();
+        callback priority-changed(int);
         out property <length> preview-x: preview.absolute-position.x;
         out property <length> preview-y: preview.absolute-position.y;
         init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
@@ -179,9 +237,42 @@ slint::slint! {
                     width: 810px;
                     model: root.sources;
                     current-index <=> root.source-index;
-                    enabled: !root.live && !root.starting;
-                    accessible-label: "O que compartilhar";
+                    enabled: !root.starting;
+                    accessible-label: root.live ? "Trocar fonte" : "O que compartilhar";
                     selected => { root.source-changed(self.current-index); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Seu upload"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
+                PrimaryButton {
+                    text: root.measuring ? "Medindo…" : root.measured ? "Medir de novo" : "Medir";
+                    clicked => { if (!root.measuring) { root.measure(); } }
+                }
+                Text {
+                    width: 578px;
+                    text: root.upload-text;
+                    color: root.measured && !root.measuring ? rgb(46, 229, 157) : #a1a1aa;
+                    wrap: word-wrap; vertical-alignment: center; accessible-role: text;
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Quando a rede apertar, priorizar"; color: #a1a1aa; vertical-alignment: center; width: 150px; wrap: word-wrap; }
+                ComboBox {
+                    width: 240px;
+                    model: ["Qualidade (nitidez)", "Balanceado", "FPS (fluidez)"];
+                    current-index <=> root.priority-index;
+                    accessible-label: "Quando a rede apertar, priorizar";
+                    accessible-description: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
+                    selected => { root.priority-changed(self.current-index); }
+                }
+                Text {
+                    width: 558px;
+                    text: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
+                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
                 }
             }
             HorizontalLayout {
@@ -248,6 +339,22 @@ slint::slint! {
             }
             }
             Text { text: root.status; color: #a1a1aa; wrap: word-wrap; accessible-role: text; }
+            if root.show-apps: VerticalLayout {
+                spacing: 6px;
+                Text { text: "Áudio da tela inteira"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
+                // ponytail: no scroll; a dozen apps fit, a ScrollView when someone has more.
+                for a in root.apps: AppSwitch {
+                    width: 480px;
+                    name: a.name;
+                    uses: a.uses;
+                    on: a.on;
+                    toggled(v) => { root.app-toggled(a.name, v); }
+                }
+                if root.apps.length == 0: Text {
+                    text: "Nenhum app usando som ou microfone agora. Abra um jogo ou player e ele aparece aqui; o que você desligar fica fora da transmissão.";
+                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; accessible-role: text;
+                }
+            }
         }
         // Side panel (web .side): people, then chat. Only while live: the session exists then.
         if root.live: Rectangle {
@@ -317,6 +424,41 @@ impl Src {
             Src::Window(h) => vec!["--window".into(), h.to_string()],
         }
     }
+
+    /// Live switch for the running child (main.rs `source` command).
+    fn cmd(self) -> serde_json::Value {
+        match self {
+            Src::Monitor(i) => json!({"cmd": "source", "monitor": i}),
+            Src::Window(h) => json!({"cmd": "source", "window": h}),
+        }
+    }
+}
+
+/// Apps the person switched off in "Áudio da tela inteira", by executable name (the web's
+/// audioAllow, inverted): a name never seen is allowed. One name per line.
+fn audio_off_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("stream-p2p").join("native-audio-off.txt")
+}
+
+fn load_audio_off() -> Vec<String> {
+    std::fs::read_to_string(audio_off_path()).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
+fn set_allowed(off: &mut Vec<String>, name: &str, on: bool) {
+    off.retain(|n| !n.eq_ignore_ascii_case(name));
+    if !on {
+        off.push(name.to_string());
+    }
+}
+
+fn app_rows(apps: Vec<crate::sysaudio::AppAudio>, off: &[String]) -> Vec<AudioApp> {
+    apps.into_iter()
+        .map(|a| AudioApp {
+            on: !off.iter().any(|n| n.eq_ignore_ascii_case(&a.name)),
+            uses: [a.sound.then_some("som"), a.mic.then_some("microfone")].into_iter().flatten().collect::<Vec<_>>().join(" · ").into(),
+            name: a.name.into(),
+        })
+        .collect()
 }
 
 /// Monitors ("Tela 1 (2560×1440)") then visible top-level windows with a title.
@@ -799,10 +941,69 @@ fn on_event(a: &App, m: serde_json::Value) {
     }
 }
 
+/// web/stream.js PRIORITIES, in the ComboBox order; saved by name, balanced when unknown.
+const PRIORITIES: [&str; 3] = ["quality", "balanced", "fps"];
+
+fn priority_path() -> std::path::PathBuf {
+    audio_off_path().with_file_name("native-priority.txt")
+}
+
+fn upload_path() -> std::path::PathBuf {
+    audio_off_path().with_file_name("native-upload.txt")
+}
+
+/// Last measured upload (Mbps), if any: the web's store 'upload' + 'uploadMeasured'.
+fn load_upload() -> Option<u32> {
+    std::fs::read_to_string(upload_path()).ok()?.trim().parse().ok().filter(|&m| m > 0)
+}
+
+/// Runs the speedtest off the UI thread, showing progress like the web, and saves the result.
+fn measure_upload(server: String, app: slint::Weak<App>) {
+    let _ = app.upgrade_in_event_loop(|a| {
+        a.set_measuring(true);
+        a.set_upload_text("Medindo seu upload…".into());
+    });
+    std::thread::spawn(move || {
+        let mb = |n: u64| (n as f64 / (1 << 20) as f64).round() as u64;
+        let progress = {
+            let app = app.clone();
+            move |sent, size| {
+                let t = format!("Enviando {} de {} MB…", mb(sent), mb(size));
+                let _ = app.upgrade_in_event_loop(move |a| a.set_upload_text(t.into()));
+            }
+        };
+        let r = crate::speedtest::measure(&server, progress);
+        if let Ok((m, _)) = r {
+            let path = upload_path();
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(&path, m.to_string());
+        }
+        let _ = app.upgrade_in_event_loop(move |a| {
+            a.set_measuring(false);
+            match r {
+                Ok((m, over)) => {
+                    a.set_measured(true);
+                    a.set_upload_text(if over { format!("Medido agora: mais de {} Mbps", crate::speedtest::MAX_MBPS) } else { format!("Medido agora: {m} Mbps") }.into());
+                }
+                Err(e) => a.set_upload_text(e.into()),
+            }
+        });
+    });
+}
+
+fn priority_index(saved: &str) -> i32 {
+    PRIORITIES.iter().position(|p| *p == saved.trim()).unwrap_or(1) as i32
+}
+
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, app: slint::Weak<App>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
+    // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
+    let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
     let mut a = vec!["--server".to_string(), server.into(), "--name".into(), name.into(), "--audio".into(), audio.into(), "--exit-on-stdin-eof".into()];
+    a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
+    a.extend(["--priority".to_string(), priority.into()]);
+    a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(src.args());
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
     let out = child.stdout.take().unwrap();
@@ -903,18 +1104,99 @@ pub fn run(args: &Args) {
     if let Some(s) = src_of(first as i32) {
         let _ = tx.send(Msg::Source(s));
     }
+    let child: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
+
+    // "Áudio da tela inteira": apps with sound or mic now, polled every 2 s while a monitor is
+    // picked (a window is its program alone). A switch saves the choice and, live, tells the child.
+    let off = std::rc::Rc::new(std::cell::RefCell::new(load_audio_off()));
+    let audio_list = args.audio == "system";
+    let on_monitor = Arc::new(std::sync::atomic::AtomicBool::new(matches!(src_of(first as i32), Some(Src::Monitor(_)))));
+    app.set_show_apps(audio_list && on_monitor.load(Ordering::Relaxed));
+    if audio_list {
+        let (weak, on_monitor) = (app.as_weak(), on_monitor.clone());
+        std::thread::spawn(move || loop {
+            if on_monitor.load(Ordering::Relaxed) {
+                match crate::sysaudio::list_sessions() {
+                    Ok(apps) => {
+                        let _ = weak.upgrade_in_event_loop(move |a| {
+                            let rows = app_rows(apps, &load_audio_off());
+                            a.set_apps(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+                        });
+                    }
+                    Err(e) => eprintln!("ui: lista de apps com som falhou: {e}"),
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        });
+    }
     {
-        let (tx, src_of) = (tx.clone(), src_of.clone());
-        app.on_source_changed(move |i| {
-            if let Some(s) = src_of(i) {
-                let _ = tx.send(Msg::Source(s));
+        let (off, child, weak) = (off.clone(), child.clone(), app.as_weak());
+        app.on_app_toggled(move |name, on| {
+            let mut off = off.borrow_mut();
+            set_allowed(&mut off, &name, on);
+            let path = audio_off_path();
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(&path, off.join("\n"));
+            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+                let _ = writeln!(stdin, "{}", json!({"cmd": "exclude", "names": *off}));
+            }
+            if let Some(a) = weak.upgrade() {
+                let rows: Vec<AudioApp> = a.get_apps().iter().map(|mut r| {
+                    if r.name == name {
+                        r.on = on;
+                    }
+                    r
+                }).collect();
+                a.set_apps(std::rc::Rc::new(slint::VecModel::from(rows)).into());
             }
         });
     }
-
-    let child: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
+    // First time on this machine: measure instead of guessing (web/app.js uploadMeasured).
+    match load_upload() {
+        Some(m) => {
+            app.set_measured(true);
+            app.set_upload_text(format!("Medido antes: {m} Mbps").into());
+        }
+        None => measure_upload(args.server.clone(), app.as_weak()),
+    }
     {
-        let (child, weak, server, audio) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone());
+        let (server, weak) = (args.server.clone(), app.as_weak());
+        app.on_measure(move || measure_upload(server.clone(), weak.clone()));
+    }
+    app.set_priority_index(priority_index(&std::fs::read_to_string(priority_path()).unwrap_or_default()));
+    {
+        let child = child.clone();
+        app.on_priority_changed(move |i| {
+            let p = PRIORITIES[i.clamp(0, 2) as usize];
+            let path = priority_path();
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(&path, p);
+            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+                let _ = writeln!(stdin, "{}", json!({"cmd": "priority", "value": p}));
+            }
+        });
+    }
+    {
+        let (tx, src_of, child, weak) = (tx.clone(), src_of.clone(), child.clone(), app.as_weak());
+        app.on_source_changed(move |i| {
+            let Some(s) = src_of(i) else { return };
+            let _ = tx.send(Msg::Source(s));
+            on_monitor.store(matches!(s, Src::Monitor(_)), Ordering::Relaxed);
+            if let Some(a) = weak.upgrade() {
+                a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
+            }
+            // Live: the child swaps its capture, same session and viewers (web's "Trocar fonte").
+            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+                if writeln!(stdin, "{}", s.cmd()).is_ok() {
+                    if let Some(a) = weak.upgrade() {
+                        a.set_status("Fonte trocada. A transmissão continua.".into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let (child, weak, server, audio, off) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone());
         app.on_toggle(move || {
             let a = weak.upgrade().unwrap();
             if let Some(mut c) = child.borrow_mut().take() {
@@ -927,7 +1209,7 @@ pub fn run(args: &Args) {
                 return;
             }
             let Some(src) = src_of(a.get_source_index()) else { return };
-            match start(&server, &audio, a.get_name().trim(), src, weak.clone()) {
+            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], weak.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.borrow_mut() = Some(c);
@@ -1094,6 +1376,36 @@ pub fn run(args: &Args) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_saved_by_name() {
+        assert_eq!(super::priority_index("fps\n"), 2);
+        assert_eq!(super::priority_index("quality"), 0);
+        assert_eq!(super::priority_index(""), 1);
+        assert_eq!(super::priority_index("x"), 1);
+    }
+
+    #[test]
+    fn audio_apps_off_by_name() {
+        let mut off = vec!["Discord".to_string()];
+        set_allowed(&mut off, "discord", true);
+        set_allowed(&mut off, "Spotify", false);
+        set_allowed(&mut off, "Spotify", false);
+        assert_eq!(off, ["Spotify"]);
+        let apps = vec![
+            crate::sysaudio::AppAudio { name: "spotify".into(), sound: true, mic: false },
+            crate::sysaudio::AppAudio { name: "Discord".into(), sound: true, mic: true },
+        ];
+        let rows = app_rows(apps, &off);
+        assert_eq!((rows[0].on, rows[0].uses.as_str()), (false, "som"));
+        assert_eq!((rows[1].on, rows[1].uses.as_str()), (true, "som · microfone"));
+    }
+
+    #[test]
+    fn live_source_command() {
+        assert_eq!(Src::Monitor(1).cmd().to_string(), r#"{"cmd":"source","monitor":1}"#);
+        assert_eq!(Src::Window(42).cmd().to_string(), r#"{"cmd":"source","window":42}"#);
+    }
 
     #[test]
     fn letterbox_centers_and_fits() {

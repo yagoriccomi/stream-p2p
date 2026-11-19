@@ -29,10 +29,9 @@ const MAX_LAG: usize = RATE / 5 * CHANNELS; // an app 200 ms ahead of the slowes
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 // Apps (executable name without .exe) left out of the full-screen mix. Changing it applies to a
 // running capture within one tick: EXCLUDE_VER tells the mixer to look again.
-static EXCLUDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) static EXCLUDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static EXCLUDE_VER: AtomicU32 = AtomicU32::new(0);
 
-#[allow(dead_code)] // window source: used once the 1b picker shares a window
 #[link(name = "user32")]
 extern "system" {
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
@@ -48,7 +47,6 @@ enum Source {
     Mix(Option<Vec<u32>>),
 }
 
-#[allow(dead_code)] // the 1b picker lists apps with sound
 pub struct AppAudio {
     pub name: String,
     pub sound: bool,
@@ -146,7 +144,6 @@ fn session_pids(direction: &Direction, only_active: bool) -> Result<Vec<u32>, St
 
 // Apps using sound or the microphone right now, one line per executable name, without this app
 // (its WebView2 processes play the voice chat and use the mic).
-#[allow(dead_code)]
 pub fn list_sessions() -> Result<Vec<AppAudio>, String> {
     wasapi::initialize_mta().ok().map_err(|e| e.to_string())?;
     let procs = Procs::snapshot();
