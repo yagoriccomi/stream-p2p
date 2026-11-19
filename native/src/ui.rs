@@ -1255,11 +1255,26 @@ pub fn run(args: &Args) {
     app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
     app.set_source_index(first as i32);
     app.set_name(args.name.clone().into());
-    // ponytail: the output list is read once at start; a device plugged in later needs a restart.
-    let outs = crate::voice::outputs();
-    let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
-    app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
-    OUTS.with(|o| *o.borrow_mut() = outs.into_iter().map(|(id, _)| id).collect());
+    // Output list re-read every 3 s so a device plugged in later shows up; selection kept by id.
+    let set_outs = {
+        let app = app.as_weak();
+        move || {
+            let Some(app) = app.upgrade() else { return };
+            let outs = crate::voice::outputs();
+            let ids: Vec<String> = outs.iter().map(|(id, _)| id.clone()).collect();
+            if OUTS.with(|o| *o.borrow() == ids) && app.get_outputs().row_count() > 0 {
+                return;
+            }
+            let cur = OUTS.with(|o| o.borrow().get((app.get_output_index() - 1).max(-1) as usize).cloned());
+            let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
+            app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
+            app.set_output_index(cur.and_then(|c| ids.iter().position(|i| *i == c)).map_or(0, |i| i as i32 + 1));
+            OUTS.with(|o| *o.borrow_mut() = ids);
+        }
+    };
+    set_outs();
+    let outs_timer = slint::Timer::default();
+    outs_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(3), set_outs);
 
     let renders = Arc::new(AtomicU64::new(0));
     {
