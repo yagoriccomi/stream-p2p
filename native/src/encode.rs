@@ -143,7 +143,7 @@ pub fn pick(chosen: Codec, available: &[Codec]) -> (Codec, Option<String>) {
 /// is handled the same way (drop the frame; if it repeats, recreate the encoder).
 pub const E_UNEXPECTED: HRESULT = HRESULT(0x8000FFFFu32 as i32);
 
-fn var_u32(v: u32) -> VARIANT {
+pub(crate) fn var_u32(v: u32) -> VARIANT {
     let mut x = VARIANT::default();
     unsafe {
         let inner = &mut *x.Anonymous.Anonymous;
@@ -152,7 +152,7 @@ fn var_u32(v: u32) -> VARIANT {
     }
     x
 }
-fn var_bool(v: bool) -> VARIANT {
+pub(crate) fn var_bool(v: bool) -> VARIANT {
     let mut x = VARIANT::default();
     unsafe {
         let inner = &mut *x.Anonymous.Anonymous;

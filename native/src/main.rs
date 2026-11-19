@@ -12,6 +12,7 @@
 //! headless as a child process, so the 1a path is what streams.
 mod audio;
 mod capture;
+mod decode;
 mod encode;
 mod msvc_shim;
 mod net;
@@ -19,6 +20,7 @@ mod sysaudio;
 mod ui;
 mod turn;
 mod voice;
+mod viewer;
 mod ws;
 
 use std::collections::HashMap;
@@ -63,12 +65,13 @@ struct Args {
     exit_on_eof: bool,
     voice: String,
     voice_aec: bool,
+    watch: Option<String>,
 }
 
-const USAGE: &str = "uso: native.exe --server <url> [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--voice mic|tone|off] [--voice-aec on|off]";
+const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--voice mic|tone|off] [--voice-aec on|off]";
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, voice: "mic".into(), voice_aec: true };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, voice: "mic".into(), voice_aec: true, watch: None };
     if let Ok(v) = std::env::var("SP2P_CODEC") {
         a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
     }
@@ -84,6 +87,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 let v = val()?;
                 a.render = ui::Render::parse(&v).ok_or_else(|| format!("--render inválido: {v}"))?
             }
+            "--watch" => a.watch = Some(val()?),
             "--bench" => a.bench = Some(val()?.parse().map_err(|_| "--bench: segundos")?),
             "--synth" => a.synth = true,
             "--exit-on-stdin-eof" => a.exit_on_eof = true,
@@ -216,6 +220,10 @@ fn main() {
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
     }
     str0m::crypto::from_feature_flags().install_process_default();
+    if let Some(code) = &args.watch {
+        viewer::run(&args.server, code, if args.name == "Transmissor" { "Espectador" } else { &args.name });
+        return;
+    }
 
     let (device, ctx) = d3d();
     let mut source = if args.synth {

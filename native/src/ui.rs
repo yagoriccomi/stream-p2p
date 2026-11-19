@@ -112,6 +112,8 @@ slint::slint! {
         in-out property <bool> ptt;
         in-out property <bool> ptt-down;
         callback voice-changed();
+        in-out property <string> watch-code;
+        callback watch();
         out property <length> preview-x: preview.absolute-position.x;
         out property <length> preview-y: preview.absolute-position.y;
         init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
@@ -221,6 +223,14 @@ slint::slint! {
                     text: !root.ptt ? "Aperte para falar: desligado" : root.ptt-down ? "Falando (V)" : "Aperte para falar: segure V";
                     clicked => { root.ptt = !root.ptt; root.voice-changed(); }
                 }
+            Text { text: "Assistir"; font-size: 22px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Código da sessão"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
+                LineEdit { width: 300px; text <=> root.watch-code; placeholder-text: "abcd-ef ou o link do convite"; accessible-label: "Código da sessão"; accepted => { root.watch(); } }
+                PrimaryButton { text: "Assistir"; clicked => { root.watch(); } }
+            }
             }
             Text { text: root.status; color: #a1a1aa; wrap: word-wrap; accessible-role: text; }
         }
@@ -272,7 +282,7 @@ fn sources() -> Vec<(Src, String)> {
 }
 
 /// Target rect of a sw×sh picture scaled to fit pw×ph, centered (letterbox / pillarbox).
-fn letterbox(sw: u32, sh: u32, pw: u32, ph: u32) -> RECT {
+pub(crate) fn letterbox(sw: u32, sh: u32, pw: u32, ph: u32) -> RECT {
     let s = (pw as f64 / sw as f64).min(ph as f64 / sh as f64);
     let (w, h) = (((sw as f64 * s).round() as i32).min(pw as i32), ((sh as f64 * s).round() as i32).min(ph as i32));
     let (l, t) = ((pw as i32 - w) / 2, (ph as i32 - h) / 2);
@@ -286,7 +296,7 @@ fn cpu_s() -> f64 {
     t(k) + t(u)
 }
 
-fn working_set_mb() -> f64 {
+pub(crate) fn working_set_mb() -> f64 {
     let mut c = PROCESS_MEMORY_COUNTERS::default();
     unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32).unwrap() };
     c.WorkingSetSize as f64 / 1048576.0
@@ -818,6 +828,34 @@ pub fn run(args: &Args) {
             }
         });
     }
+    // ponytail: "Assistir" opens the viewer in its own process and window (native.exe --watch);
+    // one at a time, killed with the app. A Slint watch screen comes when chat/voice need one.
+    let viewer: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
+    {
+        let (viewer, weak, server) = (viewer.clone(), app.as_weak(), args.server.clone());
+        app.on_watch(move || {
+            let a = weak.upgrade().unwrap();
+            let raw = a.get_watch_code().to_string();
+            let code = raw.trim().rsplit("code=").next().unwrap_or_default().split(['&', '#']).next().unwrap_or_default().to_string();
+            if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                a.set_status("Cole o código da sessão (ou o link do convite).".into());
+                return;
+            }
+            if let Some(mut c) = viewer.borrow_mut().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let exe = std::env::current_exe().unwrap_or_else(|_| "native.exe".into());
+            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim()]).stdin(std::process::Stdio::null()).spawn() {
+                Ok(c) => {
+                    *viewer.borrow_mut() = Some(c);
+                    a.set_status(format!("Abrindo a sessão {code} numa janela própria…").into());
+                }
+                Err(e) => a.set_status(format!("Não deu para assistir: {e}").into()),
+            }
+        });
+    }
+
     // swapchain: child HWND over the preview area, moved with the layout
     let mut timers = vec![];
     if mode == Render::Swapchain {
@@ -880,9 +918,11 @@ pub fn run(args: &Args) {
     }
 
     app.run().unwrap();
-    if let Some(mut c) = child.borrow_mut().take() {
-        let _ = c.kill();
-        let _ = c.wait();
+    for c in [&child, &viewer] {
+        if let Some(mut c) = c.borrow_mut().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
     std::process::exit(0); // the capture thread and WGC callbacks die with the process
 }
