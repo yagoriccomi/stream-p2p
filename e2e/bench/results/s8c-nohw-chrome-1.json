@@ -1,0 +1,156 @@
+{
+  "label": "s8c-nohw-chrome-1",
+  "at": "2026-11-13T21:55:13.825Z",
+  "viewer": "edge Chrome/157.0.8103.51",
+  "source": "synth 1080p60 + relógio",
+  "offeredProfile": "42e01f",
+  "noHw": true,
+  "measureMs": 10000,
+  "firstFrameMs": 1347,
+  "steady": {
+    "resolution": "1920x1080",
+    "fps": 59.9,
+    "kbps": 7830,
+    "freezes": 0,
+    "lost": 0,
+    "codec": "video/H264 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    "latencyMs": {
+      "median": 78,
+      "p95": 86,
+      "samples": 86
+    },
+    "audio": {
+      "kbps": 128,
+      "packetsPerS": 50,
+      "samplesPerS": 48005,
+      "level": 0.20136112552262947
+    },
+    "presenter": {
+      "workingSetMB": 131.1,
+      "peakWorkingSetMB": 132.9,
+      "cpuMs": 29140.625,
+      "cpuPctOfOneCore": 159.7
+    },
+    "viewerBuffer": {
+      "jitterBufferTargetMs": 60,
+      "showTimeMs": 60
+    },
+    "maxFrameGap": {
+      "maxGapMs": 32,
+      "frames": 599
+    }
+  },
+  "liveBitrate": [
+    {
+      "kbps": 4000,
+      "viewer": {
+        "maxGapMs": 22,
+        "frames": 133
+      }
+    },
+    {
+      "kbps": 8000,
+      "viewer": {
+        "maxGapMs": 28,
+        "frames": 131
+      }
+    }
+  ],
+  "encoderFaults": [
+    {
+      "injected": 1,
+      "viewer": {
+        "maxGapMs": 28,
+        "frames": 161
+      }
+    },
+    {
+      "injected": 2,
+      "viewer": {
+        "maxGapMs": 42,
+        "frames": 160
+      }
+    }
+  ],
+  "fallback": [],
+  "warnings": [
+    "Sua placa de vídeo não codifica vídeo. A transmissão vai usar mais processador. Dica: baixe a resolução ou o fps.",
+    "O codificador falhou, reiniciando."
+  ],
+  "afterFaults": {
+    "resolution": "1920x1080",
+    "framesSinceSteady": 739
+  },
+  "presenterStats": {
+    "audioSamples": 1422720,
+    "bitrate": 8000000,
+    "bytes": 29656277,
+    "captured": 1778,
+    "code": "f7f4-jj",
+    "codec": "H.264",
+    "connected": 1,
+    "dropped": 3,
+    "encodeMsAvg": 6.841289408450714,
+    "encoded": 1775,
+    "encoder": "Microsoft H264 Video Encoder MFT (software)",
+    "faults": 3,
+    "h": 1080,
+    "keys": 1,
+    "live": [
+      {
+        "applyMs": 0.0099,
+        "atMs": 17557,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 4000,
+        "maxEncoderGapMs": 18.8038,
+        "ok": true
+      },
+      {
+        "applyMs": 0.0039,
+        "atMs": 20574,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 8000,
+        "maxEncoderGapMs": 20.2408,
+        "ok": true
+      },
+      {
+        "atMs": 26644,
+        "codec": "H.264",
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 8.1499,
+        "software": true
+      }
+    ],
+    "notice": null,
+    "offered": [
+      "H.264"
+    ],
+    "peers": 1,
+    "profile": "42e01f",
+    "recreates": 1,
+    "skipped": 0,
+    "software": true,
+    "w": 1920
+  },
+  "presenterLog": [
+    "formatos deste PC: H.264 (software)",
+    "aviso: Sua placa de vídeo não codifica vídeo (",
+    "nenhum codificador H.264 na GPU (0xC00D36D5)). A transmissão vai usar mais processador (MFT H.264 de software).",
+    "codificador: ",
+    "H.264 Microsoft H264 Video Encoder MFT (software) (1920x1080@60, 8000 kbps, perfil 42e01f)",
+    "rede: 192.168.",
+    "0.250:49598 (UDP)",
+    "servidor: conectado",
+    "transmissão: iniciada (1080p60)",
+    "espectador fb478b: oferta enviada",
+    "espectador fb478b: conectado",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "aviso: O codificador falhou, reiniciando. (falha injetada (teste)",
+    " (0x8000FFFF))"
+  ],
+  "failures": []
+}

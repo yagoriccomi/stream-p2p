@@ -1,0 +1,156 @@
+{
+  "label": "s8c-1",
+  "at": "2026-11-13T21:54:35.433Z",
+  "viewer": "edge Edg/157.0.4341.46",
+  "source": "synth 1080p60 + relógio",
+  "offeredProfile": "42e01f",
+  "noHw": false,
+  "measureMs": 10000,
+  "firstFrameMs": 1014,
+  "steady": {
+    "resolution": "1920x1080",
+    "fps": 59.7,
+    "kbps": 8192,
+    "freezes": 0,
+    "lost": 0,
+    "codec": "video/H264 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    "latencyMs": {
+      "median": 79,
+      "p95": 94,
+      "samples": 86
+    },
+    "audio": {
+      "kbps": 128,
+      "packetsPerS": 49.9,
+      "samplesPerS": 47912,
+      "level": 0.20130008850367748
+    },
+    "presenter": {
+      "workingSetMB": 82.5,
+      "peakWorkingSetMB": 83.6,
+      "cpuMs": 2515.625,
+      "cpuPctOfOneCore": 13.4
+    },
+    "viewerBuffer": {
+      "jitterBufferTargetMs": 60,
+      "showTimeMs": 60
+    },
+    "maxFrameGap": {
+      "maxGapMs": 46,
+      "frames": 593
+    }
+  },
+  "liveBitrate": [
+    {
+      "kbps": 4000,
+      "viewer": {
+        "maxGapMs": 22,
+        "frames": 131
+      }
+    },
+    {
+      "kbps": 8000,
+      "viewer": {
+        "maxGapMs": 22,
+        "frames": 132
+      }
+    }
+  ],
+  "encoderFaults": [
+    {
+      "injected": 1,
+      "viewer": {
+        "maxGapMs": 28,
+        "frames": 160
+      }
+    },
+    {
+      "injected": 2,
+      "viewer": {
+        "maxGapMs": 118,
+        "frames": 157
+      }
+    }
+  ],
+  "fallback": [],
+  "warnings": [
+    "O codificador falhou, reiniciando."
+  ],
+  "afterFaults": {
+    "resolution": "1920x1080",
+    "framesSinceSteady": 740
+  },
+  "presenterStats": {
+    "audioSamples": 1407360,
+    "bitrate": 8000000,
+    "bytes": 28547847,
+    "captured": 1751,
+    "code": "ezde-9c",
+    "codec": "H.264",
+    "connected": 1,
+    "dropped": 3,
+    "encodeMsAvg": 5.049459954233412,
+    "encoded": 1748,
+    "encoder": "NVIDIA H.264 Encoder MFT",
+    "faults": 3,
+    "h": 1080,
+    "keys": 1,
+    "live": [
+      {
+        "applyMs": 0.0125,
+        "atMs": 17213,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 4000,
+        "maxEncoderGapMs": 19.3645,
+        "ok": true
+      },
+      {
+        "applyMs": 0.0096,
+        "atMs": 20234,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 8000,
+        "maxEncoderGapMs": 19.806,
+        "ok": true
+      },
+      {
+        "atMs": 26407,
+        "codec": "H.264",
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 82.9903,
+        "software": false
+      }
+    ],
+    "notice": null,
+    "offered": [
+      "H.264",
+      "H.265",
+      "AV1"
+    ],
+    "peers": 1,
+    "profile": "42e01f",
+    "recreates": 1,
+    "skipped": 0,
+    "software": false,
+    "w": 1920
+  },
+  "presenterLog": [
+    "formatos deste PC: H.264 (NVIDIA H.264 Encoder MFT), H.265 (NVIDIA HEVC Encoder MFT), AV1 (NVIDIA AV1 Encoder MFT)",
+    "codificador: H.264 NVIDIA H.264 Encoder MFT (1920x",
+    "1080@60, 8000 kbps, perfil 42e01f)",
+    "rede: 192.168",
+    ".0.250:60609 (UDP)",
+    "servidor: conectado",
+    "transmissão: iniciada (1080p60)",
+    "espectador ",
+    "55732f: oferta enviada",
+    "espectador 55732f: conectado",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "aviso: O codificador falhou, reiniciando. (falha injetada (teste) (",
+    "0x8000FFFF))"
+  ],
+  "failures": []
+}

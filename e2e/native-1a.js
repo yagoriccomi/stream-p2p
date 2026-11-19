@@ -9,6 +9,8 @@
 // measures 60 s by default and checks 0 freezes, longest gap <= 500 ms and the codec received.
 // --fallback (slice 8): keeps failing the encoder until it falls back (H.265/AV1 to H.264, then GPU
 // to software MFT); each time the video must resume in <= 2 s and the window gets the warning line.
+// --no-hw (slice 8c): SP2P_NO_HW_ENCODER=1 hides the GPU MFTs; checks the software MFT, the window
+// warning and video in the viewer; CPU and RAM of the presenter go to the result as always.
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
@@ -134,7 +136,7 @@ async function round(n) {
   }), 10_000, 'servidor');
   console.error(`[${opt.label}-${n}] servidor na porta ${PORT} em ${Date.now() - serverT0} ms`);
   const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
-  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}) };
+  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_NO_HW_ENCODER: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
   nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
@@ -278,6 +280,7 @@ async function round(n) {
     if (opt.fallback && !(ns.software && ns.codec === 'H.264')) fail.push(`falhas repetidas sem plano B (${ns.codec}${ns.software ? ' software' : ''})`);
     if (opt.fallback && !warnings.some((w) => /falhou de novo/.test(w))) fail.push(`sem aviso de plano B (${warnings.join(' | ')})`);
     if (opt['no-hw'] && !ns.software) fail.push('sem GPU não caiu para o MFT de software');
+    if (opt['no-hw'] && !warnings.some((w) => w.startsWith('Sua placa de vídeo não codifica vídeo.'))) fail.push(`sem aviso de GPU (${warnings.join(' | ')})`);
     result.failures = fail;
     mkdirSync(path.join(ROOT, 'e2e/bench/results'), { recursive: true });
     const file = path.join(ROOT, `e2e/bench/results/${opt.label}-${n}.json`);

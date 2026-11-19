@@ -88,7 +88,11 @@ impl Codec {
 }
 
 /// First hardware MFT (NV12 in, `codec` out) on this PC, with its friendly name.
+/// `SP2P_NO_HW_ENCODER=1` hides them all: simulates a PC without GPU encoder [ADR §2.9].
 unsafe fn find_hw(codec: Codec) -> Result<Option<(IMFActivate, String)>> {
+    if std::env::var_os("SP2P_NO_HW_ENCODER").is_some() {
+        return Ok(None);
+    }
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
     let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: codec.subtype() };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -192,17 +196,15 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Hardware MFT on `device`'s adapter, or the software MFT. `test_no_hw` pretends this PC
-    /// has no GPU encoder (exercises plan B in tests).
-    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bitrate: u32, test_no_hw: bool) -> Result<Encoder> {
+    /// Hardware MFT on `device`'s adapter, or the software MFT.
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bitrate: u32) -> Result<Encoder> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
             let (mft, events, name) = if software && codec == Codec::H264 {
                 let mft: IMFTransform = CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)?;
                 (mft, None, "Microsoft H264 Video Encoder MFT (software)".to_string())
             } else {
-                let found = if test_no_hw { None } else { find_hw(codec)? };
-                let (act, name) = found.ok_or_else(|| Error::new(MF_E_NOT_FOUND, format!("nenhum codificador {} na GPU", codec.label())))?;
+                let (act, name) = find_hw(codec)?.ok_or_else(|| Error::new(MF_E_NOT_FOUND, format!("nenhum codificador {} na GPU", codec.label())))?;
                 let mft: IMFTransform = act.ActivateObject()?;
                 let attrs = mft.GetAttributes()?;
                 attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
