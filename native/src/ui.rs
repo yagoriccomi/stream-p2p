@@ -198,6 +198,8 @@ slint::slint! {
         in property <[AudioApp]> apps;
         callback app-toggled(string, bool);
         in-out property <int> priority-index: 1;
+        in-out property <int> codec-index;
+        callback codec-changed(int);
         in property <string> upload-text: "Ainda não medido. Clique em Medir antes de transmitir.";
         in property <bool> measuring;
         in property <bool> measured;
@@ -290,6 +292,25 @@ slint::slint! {
                 Text {
                     width: 558px;
                     text: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
+                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Formato do vídeo"; color: #a1a1aa; vertical-alignment: center; width: 150px; wrap: word-wrap; }
+                ComboBox {
+                    width: 240px;
+                    model: ["H.264", "H.265", "AV1", "VP9", "VP8"];
+                    enabled: !root.live && !root.starting;
+                    current-index <=> root.codec-index;
+                    accessible-label: "Formato do vídeo";
+                    accessible-description: "Vale na próxima transmissão. Se a placa ou quem assiste não aceitar, volta para H.264 e avisa.";
+                    selected => { root.codec-changed(self.current-index); }
+                }
+                Text {
+                    width: 558px;
+                    text: "Vale na próxima transmissão. Se a placa ou quem assiste não aceitar, volta para H.264 e avisa.";
                     color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
                 }
             }
@@ -1081,6 +1102,11 @@ fn on_event(a: &App, m: serde_json::Value) {
 
 /// web/stream.js PRIORITIES, in the ComboBox order; saved by name, balanced when unknown.
 const PRIORITIES: [&str; 3] = ["quality", "balanced", "fps"];
+const CODECS: [&str; 5] = ["h264", "h265", "av1", "vp9", "vp8"];
+
+fn codec_path() -> std::path::PathBuf {
+    audio_off_path().with_file_name("native-codec.txt")
+}
 
 fn priority_path() -> std::path::PathBuf {
     audio_off_path().with_file_name("native-priority.txt")
@@ -1134,13 +1160,13 @@ fn priority_index(saved: &str) -> i32 {
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
     let mut a = vec!["--server".to_string(), server.into(), "--name".into(), name.into(), "--audio".into(), audio.into(), "--exit-on-stdin-eof".into()];
     a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
-    a.extend(["--priority".to_string(), priority.into()]);
+    a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into()]);
     a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(src.args());
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
@@ -1316,6 +1342,13 @@ pub fn run(args: &Args) {
         let (server, weak) = (args.server.clone(), app.as_weak());
         app.on_measure(move || measure_upload(server.clone(), weak.clone()));
     }
+    let saved = std::fs::read_to_string(codec_path()).unwrap_or_default();
+    app.set_codec_index(CODECS.iter().position(|c| *c == saved.trim()).unwrap_or(0) as i32);
+    app.on_codec_changed(|i| {
+        let path = codec_path();
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(&path, CODECS[i.clamp(0, 4) as usize]);
+    });
     app.set_priority_index(priority_index(&std::fs::read_to_string(priority_path()).unwrap_or_default()));
     {
         let child = child.clone();
@@ -1362,7 +1395,7 @@ pub fn run(args: &Args) {
                 return;
             }
             let Some(src) = src_of(a.get_source_index()) else { return };
-            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], weak.clone()) {
+            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], weak.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.borrow_mut() = Some(c);
@@ -1530,6 +1563,13 @@ pub fn run(args: &Args) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codecs_parse() {
+        for c in super::CODECS {
+            assert!(crate::encode::Codec::parse(c).is_some(), "{c}");
+        }
+    }
 
     #[test]
     fn priority_saved_by_name() {

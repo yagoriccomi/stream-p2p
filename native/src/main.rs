@@ -534,7 +534,6 @@ fn main() {
                         if let Some(c) = &code {
                             println!("Convite: {}", ws::invite(&args.server, c));
                             if let Some(n) = &notice {
-                                // ponytail: no format setting in the window yet, so no shortcut to it; add with the picker.
                                 println!("Aviso: {n}");
                             }
                             if no_gpu {
