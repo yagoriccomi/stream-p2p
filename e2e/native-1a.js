@@ -162,7 +162,8 @@ async function round(n) {
   const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_NO_HW_ENCODER: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}), ...(opt['turn-down'] ? { SP2P_TURN_FAIL: 'all' } : {}), ...(opt['relay-tls'] ? { SP2P_TURN_FAIL: 'udp,tcp', SP2P_TEST_TURN_CA: path.join(ROOT, `${TLS_CERT}.crt`) } : {}), ...(opt['audio-denied'] ? { SP2P_AUDIO_FAIL: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
-  nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
+  let errPartial = ''; // a line can arrive split across chunks: keep the tail until its newline
+  nat.stderr.on('data', (d) => { const lines = (errPartial + d).split(/\r?\n/); errPartial = lines.pop(); log.push(...lines.filter(Boolean)); });
   let invite = null;
   const warnings = [];
   const waiting = [];
@@ -296,7 +297,7 @@ async function round(n) {
       nat.stdin.write(`${JSON.stringify({ cmd: 'priority', value })}
 `);
       const trace = [];
-      for (let i = 0; i < 6; i++) { await sleep(1000); const x = await natStats(); trace.push([x.bweKbps, Math.round(x.bitrate / 1000), x.targetFps]); }
+      for (let i = 0; i < 6; i++) { await sleep(1000); const x = await natStats(); trace.push([x.bweKbps, Math.round(x.bitrate / 1000), x.targetFps, maxGap(await page.evaluate(() => window.__frames), Date.now() - 1000, Date.now()).frames]); }
       const t = Date.now();
       await sleep(3000);
       const s = await natStats();

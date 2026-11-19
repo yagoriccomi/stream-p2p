@@ -320,7 +320,7 @@ impl Priority {
     /// output means a new video processor and encoder, a live resize if blur shows on text.
     fn degrade(self, est: Option<u64>, cap: u32) -> (u32, u32) {
         let Some(est) = est else { return (cap, FPS) };
-        let kbps = ((est * 9 / 10) as u32).clamp(300, cap);
+        let kbps = ((est * 3 / 4) as u32).clamp(300, cap); // ponytail: 25% headroom, str0m probes overshoot the link ~20% and the HW encoder overshoots its target
         let ratio = kbps as f64 / cap as f64;
         let fps = match self {
             Priority::Fps => FPS as f64,
@@ -447,6 +447,7 @@ fn main() {
     let mut target_fps = FPS;
     let mut next_feed = Instant::now();
     let mut degrade_at = Instant::now();
+    let mut ceiling: Option<(u32, Instant)> = None; // see the collapse ceiling in the priority block
     let mut audio = audio::Audio::new(&args.audio, args.window, args.exclude.clone());
     let mut vc = voice::Voice::new(&args.voice, args.voice_aec);
 
@@ -807,7 +808,18 @@ fn main() {
         if degrade_at <= Instant::now() {
             degrade_at = Instant::now() + Duration::from_millis(500);
             let est = bwe_override.or_else(|| peers.values().filter(|p| p.connected).filter_map(|p| p.bwe_kbps).min());
-            let (kbps, fps) = priority.degrade(est, cap_kbps);
+            let (mut kbps, fps) = priority.degrade(est, cap_kbps);
+            // A collapse (estimate under half the current rate) means the link overflowed: the
+            // estimate climbed past it. Hold 70% of the rate that broke it for 30 s, or it climbs
+            // straight back into the same overflow (measured: 1660 kbps on a 1500 link, 0 fps for 5 s).
+            // ponytail: a fixed 30 s ceiling; a moving link needs this to expire sooner.
+            let cur_kbps = enc.bitrate / 1000;
+            if kbps < cur_kbps / 2 && cur_kbps > 600 {
+                ceiling = Some((cur_kbps * 7 / 10, Instant::now() + Duration::from_secs(30)));
+            }
+            if let Some((c, until)) = ceiling {
+                if until > Instant::now() { kbps = kbps.min(c) } else { ceiling = None }
+            }
             // ±10% dead band around the current rate (not the cap: at 800 kbps of a 8 Mbps cap that
             // band hid a drop to 300): every estimate wobbles, the encoder needs no change for each.
             let cur = enc.bitrate as f64 / 1000.0;
@@ -1151,11 +1163,11 @@ mod tests {
     #[test]
     fn priority_degrades_what_was_asked() {
         assert_eq!(Priority::Balanced.degrade(None, 8000), (8000, 60));
-        assert_eq!(Priority::Fps.degrade(Some(2000), 8000), (1800, 60));
-        assert_eq!(Priority::Quality.degrade(Some(2000), 8000), (1800, 15));
-        assert_eq!(Priority::Quality.degrade(Some(6000), 8000), (5400, 41));
-        assert_eq!(Priority::Balanced.degrade(Some(6000), 8000), (5400, 60));
-        assert_eq!(Priority::Balanced.degrade(Some(3000), 8000), (2700, 41));
+        assert_eq!(Priority::Fps.degrade(Some(2000), 8000), (1500, 60));
+        assert_eq!(Priority::Quality.degrade(Some(2000), 8000), (1500, 15));
+        assert_eq!(Priority::Quality.degrade(Some(6000), 8000), (4500, 34));
+        assert_eq!(Priority::Balanced.degrade(Some(6000), 8000), (4500, 60));
+        assert_eq!(Priority::Balanced.degrade(Some(3000), 8000), (2250, 34));
         assert_eq!(Priority::Balanced.degrade(Some(50_000), 8000), (8000, 60)); // never above the ceiling
         assert_eq!(Priority::Fps.degrade(Some(100), 8000), (300, 60)); // floor
         assert_eq!(args(&["--server", "http://x", "--priority", "quality"]).unwrap().priority, Priority::Quality);
