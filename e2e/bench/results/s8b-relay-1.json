@@ -1,0 +1,160 @@
+{
+  "label": "s8b-relay-1",
+  "at": "2026-11-14T00:07:18.114Z",
+  "viewer": "edge Edg/157.0.4341.46",
+  "source": "synth 1080p60 + relógio",
+  "offeredProfile": "42e01f",
+  "noHw": false,
+  "measureMs": 10000,
+  "firstFrameMs": 1363,
+  "steady": {
+    "resolution": "1920x1080",
+    "fps": 59.8,
+    "kbps": 8231,
+    "freezes": 0,
+    "lost": 0,
+    "codec": "video/H264 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    "latencyMs": {
+      "median": 85,
+      "p95": 102,
+      "samples": 84
+    },
+    "audio": {
+      "kbps": 128,
+      "packetsPerS": 50,
+      "samplesPerS": 47995,
+      "level": 0.20136112552262947
+    },
+    "presenter": {
+      "workingSetMB": 79.4,
+      "peakWorkingSetMB": 80.7,
+      "cpuMs": 2703.125,
+      "cpuPctOfOneCore": 14.4
+    },
+    "viewerBuffer": {
+      "jitterBufferTargetMs": 89,
+      "showTimeMs": 90
+    },
+    "maxFrameGap": {
+      "maxGapMs": 42,
+      "frames": 593
+    }
+  },
+  "liveBitrate": [
+    {
+      "kbps": 4000,
+      "viewer": {
+        "maxGapMs": 28,
+        "frames": 131
+      }
+    },
+    {
+      "kbps": 8000,
+      "viewer": {
+        "maxGapMs": 28,
+        "frames": 133
+      }
+    }
+  ],
+  "encoderFaults": [
+    {
+      "injected": 1,
+      "viewer": {
+        "maxGapMs": 28,
+        "frames": 161
+      }
+    },
+    {
+      "injected": 2,
+      "viewer": {
+        "maxGapMs": 132,
+        "frames": 152
+      }
+    }
+  ],
+  "afterFaults": {
+    "resolution": "1920x1080",
+    "framesSinceSteady": 728
+  },
+  "presenterStats": {
+    "audioSamples": 1418880,
+    "audioSource": "tone",
+    "bitrate": 8000000,
+    "bytes": 28742432,
+    "captured": 1765,
+    "code": "628d-u3",
+    "connected": 1,
+    "dropped": 3,
+    "encodeMsAvg": 5.705340578887615,
+    "encoded": 1762,
+    "encoder": "NVIDIA H.264 Encoder MFT",
+    "faults": 3,
+    "h": 1080,
+    "hostSendErr": 0,
+    "keys": 1,
+    "live": [
+      {
+        "applyMs": 0.0253,
+        "atMs": 17510,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 4000,
+        "maxEncoderGapMs": 19.6805,
+        "ok": true
+      },
+      {
+        "applyMs": 0.0079,
+        "atMs": 20515,
+        "cmd": "bitrate",
+        "error": null,
+        "kbps": 8000,
+        "maxEncoderGapMs": 18.9554,
+        "ok": true
+      },
+      {
+        "atMs": 26671,
+        "error": "0x8000ffff",
+        "event": "recreate",
+        "ms": 99.8404
+      }
+    ],
+    "peers": 1,
+    "profile": "42e01f",
+    "recreates": 1,
+    "relayed": [
+      "udp"
+    ],
+    "skipped": 0,
+    "software": false,
+    "turn": {
+      "noPerm": 1,
+      "recvd": 508,
+      "sent": 26108,
+      "stale": 0
+    },
+    "turnDown": false,
+    "w": 1920
+  },
+  "presenterLog": [
+    "codificador: NVIDIA H.264 Encoder MFT (1920x",
+    "1080@60, 8000 kbps, perfil 42e01f)",
+    "rede: 192.",
+    "168.0.250:58263 (UDP)",
+    "servidor: conectado",
+    "transmissão: iniciada (1080p60)",
+    "TURN: relay 127.",
+    "0.0.1:58266 via 127.0.0.1:3565 (udp)",
+    "espectador d10568: oferta enviada",
+    "TURN: 1.3",
+    "s PermissionCreated(Udp, 127.0.0.1)",
+    "espectador d10568: conectado",
+    "aviso: espectador d10568 conectado pelo servidor de apoio (TURN udp). Pode ter um pouco mais de atraso.",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "codificador: erro 0x8000ffff, quadro descartado",
+    "aviso: O codificador falhou, reiniciando (falha injetada (teste) (0x8000FFFF",
+    "))"
+  ],
+  "notices": [],
+  "outage": {},
+  "failures": []
+}

@@ -72,6 +72,8 @@ pub struct Peer {
     pub offered_at: Instant,
     pub connected: bool,
     pub tries: u32,
+    /// Offered a host candidate (a direct path is possible); false with SP2P_RELAY_ONLY.
+    pub direct: bool,
     /// Relay candidates given to this viewer.
     pub relays: Vec<Candidate>,
     /// Route of the media once connected: None direct, Some(transport to the TURN server).
@@ -111,7 +113,8 @@ impl Peer {
             add_codec(&mut b, c, profile);
         }
         let mut rtc = b.build(Instant::now());
-        if std::env::var("SP2P_RELAY_ONLY").is_err() {
+        let direct = std::env::var("SP2P_RELAY_ONLY").is_err();
+        if direct {
             let _ = rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
         }
         for c in relays {
@@ -123,7 +126,7 @@ impl Peer {
         let (offer, pending) = api.apply().expect("offer with media");
         let nid = nid();
         let data = json!({"sdp": {"type": "offer", "sdp": offer.to_sdp_string()}, "nid": nid});
-        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, codec, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, relays: relays.to_vec(), via: None };
+        let peer = Peer { id: id.into(), rtc, video, audio, nid, profile, codec, pending: Some(pending), offered_at: Instant::now(), connected: false, tries: 0, direct, relays: relays.to_vec(), via: None };
         (peer, data)
     }
 
@@ -179,6 +182,13 @@ impl Peer {
     pub fn pt(&mut self) -> Option<str0m::media::Pt> {
         let want = rtp_codec(self.codec);
         self.rtc.writer(self.video)?.payload_params().find(|p| p.spec().codec == want).map(|p| p.pt())
+    }
+
+    /// Only TURN can carry this viewer: not connected and either no direct path was offered
+    /// (3 s grace) or a direct attempt already ran out (re-offered). A slow direct connect is
+    /// not this; main.rs warns "TURN fora" only when this holds and every relay failed.
+    pub fn needs_turn(&self, now: Instant) -> bool {
+        !self.connected && (self.tries > 0 || (!self.direct && now.duration_since(self.offered_at) >= Duration::from_secs(3)))
     }
 
     /// When to offer again: not connected 10 s after the offer, or the connection died.
@@ -298,6 +308,21 @@ mod tests {
         assert!(p.needs_retry(t + CONNECT_TIMEOUT));
         p.connected = true;
         assert!(!p.needs_retry(t + Duration::from_secs(60)), "connected and alive: keep");
+    }
+
+    #[test]
+    fn needs_turn_only_when_direct_cannot_help() {
+        let (mut p, _) = Peer::offer("v1", addr(), &[], Codec::H264, Profile::ConstrainedBaseline, &[Codec::H264]);
+        let t = p.offered_at + Duration::from_secs(5);
+        p.direct = true;
+        assert!(!p.needs_turn(t), "slow direct connect: no TURN involved");
+        p.tries = 1;
+        assert!(p.needs_turn(t), "direct attempt ran out");
+        p.connected = true;
+        assert!(!p.needs_turn(t));
+        (p.connected, p.tries, p.direct) = (false, 0, false);
+        assert!(!p.needs_turn(p.offered_at + Duration::from_secs(2)), "relay-only: grace");
+        assert!(p.needs_turn(t), "relay-only and not connected");
     }
 
     #[test]

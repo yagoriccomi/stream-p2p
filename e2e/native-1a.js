@@ -21,11 +21,18 @@
 // --relay-tcp (implies --relay): TURN over TCP only (~/go/bin/sp2p-turn-tcp.exe, from e2e/turn-tcp).
 // /ice.json lists UDP first on a port nothing answers, then TCP: the presenter must fall back to
 // TCP and log the "servidor de apoio" notice.
+// --relay-tls (implies --relay-tcp): same server plus a TLS listener (native/src/testdata/localhost.*,
+// self-signed, trusted only via SP2P_TEST_TURN_CA). SP2P_TURN_FAIL=udp,tcp makes the presenter use
+// turns:localhost; the viewer stays on TCP. fps >= 50 (TLS costs CPU), stats.relayed "tls".
+// --turn-down (implies --relay): SP2P_TURN_FAIL=all blocks UDP, TCP and TLS. The presenter must print
+// the "servidor de apoio" warning, a diagnostic without the credential, and recover on heal + retry.
+// --audio-denied: --audio system with SP2P_AUDIO_FAIL=1. Warning, video keeps flowing, and system
+// audio starts after heal (backoff retry).
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
 import net from 'node:net';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
@@ -35,9 +42,13 @@ const { values: opt } = parseArgs({ options: {
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
   'measure-ms': { type: 'string' }, codec: { type: 'string' }, fallback: { type: 'boolean', default: false }, relay: { type: 'boolean', default: false },
-  renew: { type: 'boolean', default: false }, 'relay-tcp': { type: 'boolean', default: false },
+  renew: { type: 'boolean', default: false }, 'relay-tcp': { type: 'boolean', default: false }, 'relay-tls': { type: 'boolean', default: false },
+  'turn-down': { type: 'boolean', default: false }, 'audio-denied': { type: 'boolean', default: false },
 } });
-if (opt['relay-tcp']) opt.relay = true;
+if (opt['relay-tls']) opt['relay-tcp'] = true;
+if (opt['relay-tcp'] || opt['turn-down']) opt.relay = true;
+const TRANSPORT = opt['relay-tls'] ? 'tls' : 'tcp';
+const TLS_CERT = path.join('native', 'src', 'testdata', 'localhost'); // .crt is its own CA
 const TURN_BIN = process.env.NETSIM_TURN_BIN ?? path.join(homedir(), 'go', 'bin', opt['relay-tcp'] ? 'sp2p-turn-tcp.exe' : 'simple.exe');
 const TURN_PORT = 3478 + Math.floor(Math.random() * 400);
 if (opt.relay && !existsSync(TURN_BIN)) throw new Error(`TURN não encontrado em ${TURN_BIN}`);
@@ -57,6 +68,8 @@ const BROWSER = opt.viewer === 'firefox' ? process.env.FIREFOX_PATH : process.en
 if (!existsSync(BIN)) throw new Error(`falta ${BIN}: rode cd native && cargo build --release`);
 if (!BROWSER || !existsSync(BROWSER)) throw new Error(opt.viewer === 'firefox' ? 'defina FIREFOX_PATH' : 'Edge/Chrome não encontrado; defina CHROME_PATH');
 
+const TURN_WARNING = 'Aviso: Não foi possível conectar pelo servidor de apoio. Pode ser firewall ou rede da empresa.';
+const AUDIO_WARNING = 'Aviso: Não conseguimos acessar o áudio. Confira as permissões do Windows.';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const withTimeout = (p, ms, what) => Promise.race([p, sleep(ms).then(() => { throw new Error(`timeout: ${what}`); })]);
 
@@ -124,8 +137,9 @@ const maxGap = (frames, from, to) => {
 };
 
 async function round(n) {
-  const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e'], { stdio: 'ignore', windowsHide: true }) : null;
-  const iceEnv = opt.relay ? { TURN_URLS: opt['relay-tcp'] ? `turn:127.0.0.1:${TURN_PORT}?transport=udp,turn:127.0.0.1:${TURN_PORT}?transport=tcp` : `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
+  const tlsArgs = opt['relay-tls'] ? ['-tls-port', String(TURN_PORT + 1), '-cert', `${TLS_CERT}.crt`, '-key', `${TLS_CERT}.key`] : [];
+  const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e', ...tlsArgs], { cwd: ROOT, stdio: 'ignore', windowsHide: true }) : null;
+  const iceEnv = opt.relay ? { TURN_URLS: opt['relay-tcp'] || opt['turn-down'] ? `turn:127.0.0.1:${TURN_PORT}?transport=udp,turn:127.0.0.1:${TURN_PORT}?transport=tcp${opt['relay-tls'] ? `,turns:localhost:${TURN_PORT + 1}` : ''}` : `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
   const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT, ...iceEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   let serverErr = '';
   server.stderr.on('data', (d) => { serverErr += d; });
@@ -135,8 +149,8 @@ async function round(n) {
     server.on('exit', (c) => j(new Error(`servidor saiu (${c}) na porta ${PORT}: ${serverErr.split('\n').find((l) => /Error/.test(l)) ?? serverErr}`)));
   }), 10_000, 'servidor');
   console.error(`[${opt.label}-${n}] servidor na porta ${PORT} em ${Date.now() - serverT0} ms`);
-  const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
-  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_NO_HW_ENCODER: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}) };
+  const args = ['--server', BASE, '--name', 'Nativo', '--audio', opt['audio-denied'] ? 'system' : 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth']), ...(opt.codec ? ['--codec', opt.codec] : [])];
+  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_NO_HW_ENCODER: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}), ...(opt['turn-down'] ? { SP2P_TURN_FAIL: 'all' } : {}), ...(opt['relay-tls'] ? { SP2P_TURN_FAIL: 'udp,tcp', SP2P_TEST_TURN_CA: path.join(ROOT, `${TLS_CERT}.crt`) } : {}), ...(opt['audio-denied'] ? { SP2P_AUDIO_FAIL: '1' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
   nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
@@ -151,10 +165,11 @@ async function round(n) {
       const m = line.match(/^Convite: (\S+)/);
       if (m) invite = m[1];
       else if (line.startsWith('Aviso: ')) warnings.push(line.slice(7));
-      else if (line.startsWith('{')) waiting.shift()?.(JSON.parse(line).stats);
+      else if (line.startsWith('{')) waiting.shift()?.(JSON.parse(line));
     }
   });
-  const natStats = () => withTimeout(new Promise((r) => { waiting.push(r); nat.stdin.write('{"cmd":"stats"}\n'); }), 5000, 'stats do nativo');
+  const natCmd = (cmd) => withTimeout(new Promise((r) => { waiting.push(r); nat.stdin.write(`${JSON.stringify({ cmd })}\n`); }), 5000, `${cmd} do nativo`);
+  const natStats = async () => (await natCmd('stats')).stats;
   const profileDir = mkdtempSync(path.join(tmpdir(), 'sp2p-1a-'));
   let browser = null;
   try {
@@ -172,7 +187,15 @@ async function round(n) {
     if (opt.relay) await page.evaluateOnNewDocument(() => { const N = window.RTCPeerConnection; window.RTCPeerConnection = class extends N { constructor(cfg = {}, ...r) { super({ ...cfg, iceTransportPolicy: 'relay' }, ...r); } }; });
     const browserVersion = await browser.version();
     const t0 = Date.now();
-    await page.goto(`${invite}&name=Espectador&auto=1`);
+    await page.goto(`${invite}&name=Espectador&auto=1`, opt['turn-down'] ? { waitUntil: 'domcontentloaded' } : {}); // load waits on the blocked TURN
+    const outage = {};
+    if (opt['turn-down']) {
+      await withTimeout((async () => { while (!warnings.includes(TURN_WARNING.slice(7))) await sleep(200); })(), 30_000, 'aviso "servidor de apoio"');
+      outage.warnedMs = Date.now() - t0;
+      outage.diag = (await natCmd('diag')).diag;
+      outage.videoWhileDown = (await rtpStats(page))?.video?.frames ?? 0;
+      nat.stdin.write('{"cmd":"heal"}\n{"cmd":"retry"}\n');
+    }
     await withTimeout((async () => { while (!(await rtpStats(page))?.video?.frames) await sleep(200); })(), 30_000, 'primeiro quadro no espectador');
     const firstFrameMs = Date.now() - t0;
     await sleep(5000); // settle: bandwidth estimate and jitter buffer
@@ -235,6 +258,11 @@ async function round(n) {
       fallback.push({ codec: s.codec, software: s.software, warning: warnings.at(-1), viewer: maxGap(await page.evaluate(() => window.__frames), at - 200, at + 2500) });
     }
     const after = await rtpStats(page);
+    if (opt['audio-denied']) {
+      outage.sourceWhileDenied = (await natStats()).audioSource;
+      nat.stdin.write('{"cmd":"heal"}\n');
+      await sleep(7000); // backoff 1, 2, 4, 5 s
+    }
     // Frames presented since steady, from the <video> element: survives the new RTCPeerConnection of a
     // renegotiation (framesDecoded restarts at 0 on it). ponytail: __frames keeps the last 10-20k only.
     const framesSinceSteady = maxGap(await page.evaluate(() => window.__frames), tA + secs * 1000, Date.now()).frames;
@@ -244,11 +272,11 @@ async function round(n) {
       source: opt.screen ? 'monitor (WGC)' : 'synth 1080p60 + relógio', offeredProfile: opt.profile, noHw: opt['no-hw'],
       measureMs: MEASURE_MS, firstFrameMs, steady, liveBitrate: live, encoderFaults: faults, fallback, warnings,
       afterFaults: { resolution: `${after.video.w}x${after.video.h}`, framesSinceSteady, codec: after.video.codec },
-      presenterStats: ns, presenterLog: log,
+      presenterStats: ns, presenterLog: log, outage,
     };
     const fail = [];
     if (steady.resolution !== '1920x1080') fail.push(`resolução ${steady.resolution}`);
-    if (!opt.screen && steady.fps < 55) fail.push(`fps ${steady.fps}`);
+    if (!opt.screen && steady.fps < (opt['relay-tls'] ? 50 : 55)) fail.push(`fps ${steady.fps}`);
     if (typeof steady.latencyMs === 'object' && steady.latencyMs.median >= LIMITS.latencyMs) fail.push(`latência ${steady.latencyMs.median} ms`);
     if (steady.presenter.peakWorkingSetMB >= LIMITS.workingSetMB) fail.push(`RAM ${steady.presenter.peakWorkingSetMB} MB`);
     if (!(steady.audio.packetsPerS > 40)) fail.push(`áudio ${steady.audio.packetsPerS} pacotes/s`);
@@ -257,11 +285,22 @@ async function round(n) {
       result.renew = { moved, closed };
       if (moved < Math.floor(MEASURE_MS / 20_000) || closed < moved - 1) fail.push(`renovação: ${moved} trocas, ${closed} fechadas`);
     }
-    if (opt['relay-tcp'] && !log.join('').includes('servidor de apoio (TURN tcp)')) fail.push('sem aviso "servidor de apoio" via TURN TCP');
-    if (opt['relay-tcp'] && !ns.relayed?.includes('tcp')) fail.push(`stats.relayed ${JSON.stringify(ns.relayed)}`);
+    if (opt['relay-tcp'] && !log.join('').includes(`servidor de apoio (TURN ${TRANSPORT})`)) fail.push(`sem aviso "servidor de apoio" via TURN ${TRANSPORT}`);
+    if (opt['relay-tcp'] && !ns.relayed?.includes(TRANSPORT)) fail.push(`stats.relayed ${JSON.stringify(ns.relayed)}`);
     // Over TCP only the deliberate drop (queued > 250 ms, stats turn.stale, whole run) may lose packets.
     if (opt['relay-tcp'] && steady.lost > (ns.turn?.stale ?? 0)) fail.push(`${steady.lost} pacotes perdidos sobre TCP, só ${ns.turn?.stale} descartados de propósito`);
     if (opt['relay-tcp'] && firstFrameMs > 8000) fail.push(`primeiro quadro em ${firstFrameMs} ms (fallback para TCP demorou)`);
+    if (opt['turn-down']) {
+      if (/e2e|sp2p=|credential/i.test(outage.diag)) fail.push('diagnóstico com credencial');
+      if (!/udp .*tcp /.test(outage.diag) || !outage.diag.includes('erro:')) fail.push(`diagnóstico incompleto: ${outage.diag}`);
+      if (outage.videoWhileDown) fail.push('vídeo chegou com o TURN bloqueado');
+      if (ns.turnDown) fail.push('aviso de TURN ainda ativo depois de recuperar');
+    } else if (warnings.includes(TURN_WARNING.slice(7))) fail.push('aviso "servidor de apoio" sem queda do TURN');
+    if (opt['audio-denied']) {
+      if (!warnings.includes(AUDIO_WARNING.slice(7))) fail.push('sem aviso de áudio');
+      if (outage.sourceWhileDenied !== 'retrying') fail.push(`áudio negado: fonte ${outage.sourceWhileDenied}`);
+      if (ns.audioSource !== 'system') fail.push(`áudio não voltou depois de liberar: ${ns.audioSource}`);
+    } else if (warnings.includes(AUDIO_WARNING.slice(7))) fail.push('aviso de áudio sem falha');
     // A still monitor only sends a repeat every 100 ms (capture.rs REPEAT): gaps say nothing there.
     if (!opt.screen && (steady.freezes > 0 || steady.maxFrameGap.maxGapMs > LIMITS.steadyGapMs)) fail.push(`regime: ${steady.freezes} congelamentos, maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
     if (!opt.screen) for (const l of live) if (l.viewer.maxGapMs > LIMITS.freezeMs) fail.push(`bitrate ${l.kbps}: congelou ${l.viewer.maxGapMs} ms`);
