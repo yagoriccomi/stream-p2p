@@ -15,6 +15,7 @@ mod msvc_shim;
 mod net;
 mod sysaudio;
 mod ui;
+mod turn;
 mod ws;
 
 use std::collections::HashMap;
@@ -224,6 +225,8 @@ fn main() {
         std::process::exit(2);
     });
     let device_id = device_id();
+    let turn_rx = turn::watch(args.server.clone());
+    let mut relays = turn::Relays::new();
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
     let exit_on_eof = args.exit_on_eof;
@@ -261,6 +264,7 @@ fn main() {
     let mut src_bytes = 0u64;
     let mut src_frames = 0u64;
     let mut buf = vec![0u8; 2000];
+    let mut host_send_err = 0u64;
 
     loop {
         let mut busy = false;
@@ -303,7 +307,7 @@ fn main() {
                 }
                 "child" => {
                     let id = m["id"].as_str().unwrap_or_default().to_string();
-                    let (p, data) = Peer::offer(&id, addr, profile);
+                    let (p, data) = Peer::offer(&id, addr, &relays.candidates(), profile);
                     signaling.send(json!({"type": "signal", "to": id, "data": data}));
                     eprintln!("espectador {}: oferta enviada", &id[..id.len().min(6)]);
                     peers.insert(id, p);
@@ -331,7 +335,7 @@ fn main() {
                             need_input = 0;
                             fed_at.clear();
                         }
-                        let (np, data) = Peer::offer(&from, addr, profile);
+                        let (np, data) = Peer::offer(&from, addr, &relays.candidates(), profile);
                         signaling.send(json!({"type": "signal", "to": from, "data": data}));
                         peers.insert(from, np);
                         live.push(json!({"event": "fallback", "from": format!("{:06x}", was.level_id()), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
@@ -359,6 +363,7 @@ fn main() {
                     "encodeMsAvg": if c.encoded > 0 { c.enc_ms / c.encoded as f64 } else { 0.0 },
                     "peers": peers.len(), "connected": peers.values().filter(|p| p.connected).count(),
                     "audioSamples": audio.samples, "code": code, "live": live,
+                    "turn": {"sent": relays.sent, "recvd": relays.recvd, "noPerm": relays.no_perm}, "hostSendErr": host_send_err,
                 }})),
                 "bitrate" => {
                     let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
@@ -517,12 +522,18 @@ fn main() {
 
         // ── network ──
         let mut timeout = Instant::now() + Duration::from_millis(50);
-        let drain = |p: &mut Peer, want_key: &mut bool| -> Instant {
+        if let Ok(servers) = turn_rx.try_recv() {
+            relays.add(servers);
+        }
+        relays.tick();
+        let drain = |p: &mut Peer, want_key: &mut bool, relays: &mut turn::Relays, host_send_err: &mut u64| -> Instant {
             loop {
                 match p.rtc.poll_output() {
                     Ok(Output::Timeout(t)) => return t,
                     Ok(Output::Transmit(t)) => {
-                        let _ = sock.send_to(&t.contents, t.destination);
+                        if !relays.send(t.source, t.destination, &t.contents) && sock.send_to(&t.contents, t.destination).is_err() {
+                            *host_send_err += 1;
+                        }
                     }
                     Ok(Output::Event(Event::Connected)) => {
                         p.connected = true;
@@ -544,7 +555,7 @@ fn main() {
             }
         };
         for p in peers.values_mut() {
-            timeout = timeout.min(drain(p, &mut want_key));
+            timeout = timeout.min(drain(p, &mut want_key, &mut relays, &mut host_send_err));
         }
         while let Ok((n, from)) = sock.recv_from(&mut buf) {
             busy = true;
@@ -555,20 +566,37 @@ fn main() {
                 }
             }
         }
+        while let Some((source, destination, data)) = relays.recv() {
+            busy = true;
+            if let Ok(contents) = data.as_slice().try_into() {
+                let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination, contents });
+                if let Some(p) = peers.values_mut().find(|p| p.rtc.accepts(&input)) {
+                    let _ = p.rtc.handle_input(input);
+                }
+            }
+        }
         let now = Instant::now();
         for p in peers.values_mut() {
             if now >= timeout || busy {
                 let _ = p.rtc.handle_input(Input::Timeout(now));
             }
-            drain(p, &mut want_key);
+            drain(p, &mut want_key, &mut relays, &mut host_send_err);
         }
 
         // ── re-offer to viewers that never connected or dropped (web/stream.js recover) ──
+        // New TURN credentials: move connected viewers to the new allocation before the old dies.
+        let fresh = relays.candidates();
+        for p in peers.values_mut().filter(|p| p.connected && p.stale(&fresh)) {
+            eprintln!("espectador {}: renovando TURN", &p.id[..p.id.len().min(6)]);
+            for data in p.renew(fresh.clone()) {
+                signaling.send(json!({"type": "signal", "to": p.id, "data": data}));
+            }
+        }
         let retry: Vec<String> = peers.values().filter(|p| p.needs_retry(now)).map(|p| p.id.clone()).collect();
         for id in retry {
             let tries = peers[&id].tries + 1;
             eprintln!("espectador {}: refazendo a conexão (tentativa {tries})", &id[..id.len().min(6)]);
-            let (mut np, data) = Peer::offer(&id, addr, profile);
+            let (mut np, data) = Peer::offer(&id, addr, &fresh, profile);
             np.tries = tries;
             signaling.send(json!({"type": "signal", "to": id, "data": data}));
             peers.insert(id, np);

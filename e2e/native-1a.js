@@ -8,10 +8,14 @@
 // --viewer firefox needs FIREFOX_PATH; --profile 4d001f with it checks the fallback to 42e01f [r19].
 // --screen captures the real monitor instead of --synth (no clock: latency not measured; a still
 // desktop is repeated at 10 fps, so fps and freeze checks are skipped).
+// --relay: slice 5. Local pion TURN (~/go/bin/simple.exe, as e2e/netsim.js) in /ice.json, presenter
+// with SP2P_RELAY_ONLY=1 and the viewer with iceTransportPolicy 'relay': every byte crosses the TURN.
+// --renew (with --relay): /ice.json reloaded every 20 s (SP2P_ICE_RELOAD_S); each reload must move
+// the viewer to the new allocation and close the old one, with no freeze in the steady phase.
 // Results: e2e/bench/results/<label>-<n>.json. Exit 1 when a done-criterion fails.
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import puppeteer from 'puppeteer-core';
@@ -20,14 +24,18 @@ const { values: opt } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, label: { type: 'string', default: 's1a' },
   viewer: { type: 'string', default: 'edge' }, profile: { type: 'string', default: '42e01f' },
   'no-hw': { type: 'boolean', default: false }, screen: { type: 'boolean', default: false },
-  'measure-ms': { type: 'string', default: '10000' },
+  'measure-ms': { type: 'string', default: '10000' }, relay: { type: 'boolean', default: false },
+  renew: { type: 'boolean', default: false },
 } });
+const TURN_BIN = process.env.NETSIM_TURN_BIN ?? path.join(homedir(), 'go', 'bin', 'simple.exe');
+const TURN_PORT = 3478 + Math.floor(Math.random() * 400);
+if (opt.relay && !existsSync(TURN_BIN)) throw new Error(`TURN não encontrado em ${TURN_BIN}`);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..');
 const BIN = path.join(ROOT, 'native/target/release/native.exe');
 const PORT = 3990 + Math.floor(Math.random() * 9);
 const BASE = `http://localhost:${PORT}`;
 const MEASURE_MS = Number(opt['measure-ms']);
-const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100 };
+const LIMITS = { latencyMs: 100, workingSetMB: 200, freezeMs: 100, steadyGapMs: 500 };
 const BROWSER = opt.viewer === 'firefox' ? process.env.FIREFOX_PATH : process.env.CHROME_PATH ?? [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
@@ -102,10 +110,12 @@ const maxGap = (frames, from, to) => {
 };
 
 async function round(n) {
-  const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const turn = opt.relay ? spawn(TURN_BIN, ['-public-ip', '127.0.0.1', '-port', String(TURN_PORT), '-users', 'sp2p=e2e'], { stdio: 'ignore', windowsHide: true }) : null;
+  const iceEnv = opt.relay ? { TURN_URLS: `turn:127.0.0.1:${TURN_PORT}?transport=udp`, TURN_USERNAME: 'sp2p', TURN_CREDENTIAL: 'e2e', TURN_SECRET: '', CF_TURN_KEY_ID: '' } : {};
+  const server = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT, ...iceEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
   await withTimeout(new Promise((r) => server.stdout.on('data', (d) => String(d).includes('stream-p2p em') && r())), 10_000, 'servidor');
   const args = ['--server', BASE, '--name', 'Nativo', '--audio', 'tone', '--profile', opt.profile, ...(opt.screen ? [] : ['--synth'])];
-  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}) };
+  const env = { ...process.env, ...(opt['no-hw'] ? { SP2P_TEST_NO_HW: '1' } : {}), ...(opt.relay ? { SP2P_RELAY_ONLY: '1' } : {}), ...(opt.renew ? { SP2P_ICE_RELOAD_S: '20' } : {}) };
   const nat = spawn(BIN, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
   const log = [];
   nat.stderr.on('data', (d) => log.push(...String(d).split(/\r?\n/).filter(Boolean)));
@@ -133,6 +143,7 @@ async function round(n) {
     const page = (await browser.pages())[0] ?? await browser.newPage();
     await page.setViewport({ width: 1280, height: 800 });
     await page.evaluateOnNewDocument(PAGE_HOOKS);
+    if (opt.relay) await page.evaluateOnNewDocument(() => { const N = window.RTCPeerConnection; window.RTCPeerConnection = class extends N { constructor(cfg = {}, ...r) { super({ ...cfg, iceTransportPolicy: 'relay' }, ...r); } }; });
     const browserVersion = await browser.version();
     const t0 = Date.now();
     await page.goto(`${invite}&name=Espectador&auto=1`);
@@ -203,7 +214,13 @@ async function round(n) {
     if (typeof steady.latencyMs === 'object' && steady.latencyMs.median >= LIMITS.latencyMs) fail.push(`latência ${steady.latencyMs.median} ms`);
     if (steady.presenter.peakWorkingSetMB >= LIMITS.workingSetMB) fail.push(`RAM ${steady.presenter.peakWorkingSetMB} MB`);
     if (!(steady.audio.packetsPerS > 40)) fail.push(`áudio ${steady.audio.packetsPerS} pacotes/s`);
+    if (opt.renew) {
+      const moved = log.filter((l) => l.includes('renovando TURN')).length, closed = log.filter((l) => l.includes('alocação antiga')).length;
+      result.renew = { moved, closed };
+      if (moved < Math.floor(MEASURE_MS / 20_000) || closed < moved - 1) fail.push(`renovação: ${moved} trocas, ${closed} fechadas`);
+    }
     // A still monitor only sends a repeat every 100 ms (capture.rs REPEAT): gaps say nothing there.
+    if (!opt.screen && (steady.freezes > 0 || steady.maxFrameGap.maxGapMs > LIMITS.steadyGapMs)) fail.push(`regime: ${steady.freezes} congelamentos, maior intervalo ${steady.maxFrameGap.maxGapMs} ms`);
     if (!opt.screen) for (const l of live) if (l.viewer.maxGapMs > LIMITS.freezeMs) fail.push(`bitrate ${l.kbps}: congelou ${l.viewer.maxGapMs} ms`);
     if (!(ns.recreates >= 1)) fail.push('falha repetida não recriou o encoder');
     if (!(result.afterFaults.framesSinceSteady > 0)) fail.push('vídeo parou depois das falhas');
@@ -213,13 +230,14 @@ async function round(n) {
     mkdirSync(path.join(ROOT, 'e2e/bench/results'), { recursive: true });
     const file = path.join(ROOT, `e2e/bench/results/${opt.label}-${n}.json`);
     writeFileSync(file, `${JSON.stringify(result, null, 2)}\n`);
-    console.log(`[${result.label}] ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
+    console.log(`[${result.label}] ${steady.resolution} ${steady.fps} fps, ${steady.kbps} kbps, latência ${JSON.stringify(steady.latencyMs)}, buffer ${steady.viewerBuffer.jitterBufferTargetMs} ms, RAM ${steady.presenter.workingSetMB}/${steady.presenter.peakWorkingSetMB} MB, CPU ${steady.presenter.cpuPctOfOneCore}%, áudio ${steady.audio.packetsPerS} pct/s; bitrate gaps ${live.map((l) => l.viewer.maxGapMs).join('/')} ms; falhas gaps ${faults.map((f) => f.viewer.maxGapMs).join('/')} ms; recreates ${ns.recreates}; regime ${steady.freezes} congel., gap ${steady.maxFrameGap.maxGapMs} ms, perdidos ${steady.lost}; turn ${JSON.stringify(ns.turn)}${fail.length ? `\n  FALHOU: ${fail.join('; ')}` : ''}`);
     return fail.length === 0;
   } finally {
     await browser?.close().catch(() => {});
     nat.stdin.end();
     nat.kill();
     server.kill();
+    turn?.kill();
     await sleep(500);
     rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 });
   }

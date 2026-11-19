@@ -19,6 +19,8 @@ slint = { version = "~1.18", default-features = false, features = ["std", "compa
 wgpu = { version = "30", default-features = false, features = ["dx12"] }
 wgpu-hal = { version = "30", features = ["dx12"] }
 raw-window-handle = "0.6"
+turn-client-proto = "0.7"
+native-tls = "0.2"
 
 [dependencies.windows]
 version = "0.62"
@@ -40,6 +42,7 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_Media",
   "Win32_Media_MediaFoundation",
+  "Win32_Networking_WinSock",
   "Win32_System_Com",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_ProcessStatus",
