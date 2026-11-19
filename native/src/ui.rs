@@ -178,6 +178,8 @@ slint::slint! {
         in property <[string]> chat;
         in-out property <string> draft;
         in-out property <string> new-name;
+        // Two-click confirm for Remover/Bloquear, like the web confirm(): first click arms "kick<id>".
+        in-out property <string> armed;
         callback volume(string, float);
         callback send-chat();
         callback rename();
@@ -459,8 +461,8 @@ slint::slint! {
                             spacing: 6px;
                             if p.can-pass: Button { text: "Passar a vez"; accessible-label: "Passar a vez para " + p.name; clicked => { root.act("passTurn", p.id); } }
                             if p.can-mute: Button { text: "Silenciar"; accessible-label: "Silenciar " + p.name + " para todos"; clicked => { root.act("muteForAll", p.id); } }
-                            if p.can-kick: Button { text: "Remover"; accessible-label: "Remover " + p.name + " da sessão"; clicked => { root.act("kick", p.id); } }
-                            if p.can-ban: Button { text: "Bloquear"; accessible-label: "Bloquear " + p.name + " nesta sessão"; clicked => { root.act("ban", p.id); } }
+                            if p.can-kick: Button { text: root.armed == "kick" + p.id ? "Confirmar remoção" : "Remover"; accessible-label: "Remover " + p.name + " da sessão"; clicked => { if root.armed == "kick" + p.id { root.armed = ""; root.act("kick", p.id); } else { root.armed = "kick" + p.id; } } }
+                            if p.can-ban: Button { text: root.armed == "ban" + p.id ? "Confirmar bloqueio" : "Bloquear"; accessible-label: "Bloquear " + p.name + " nesta sessão"; clicked => { if root.armed == "ban" + p.id { root.armed = ""; root.act("ban", p.id); } else { root.armed = "ban" + p.id; } } }
                         }
                     }
                 }
@@ -1438,7 +1440,6 @@ pub fn run(args: &Args) {
     }
     {
         let child = child.clone();
-        // ponytail: no confirm() before Remover/Bloquear like the web; the buttons are explicit.
         app.on_act(move |action, id| {
             if let Some(c) = child.borrow_mut().as_mut() {
                 let v = match action.as_str() {
