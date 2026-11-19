@@ -178,10 +178,14 @@ slint::slint! {
         in property <[string]> chat;
         in-out property <string> draft;
         in-out property <string> new-name;
+        // Two-click confirm for Remover/Bloquear, like the web confirm(): first click arms "kick<id>".
+        in-out property <string> armed;
+        // Armed button falls back to normal after 3 s, so a stray later click does not confirm.
+        Timer { interval: 3s; running: root.armed != ""; triggered => { root.armed = ""; } }
         callback volume(string, float);
         callback send-chat();
         callback rename();
-        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "declineRequest", target id;
+        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "promote" | "demote" | "transferOwner" | "declineRequest", target id;
                                       // "requestTurn" | "cancelRequest" | "startStream" | "pause", ""
         // Turn (slice 15b, room::turn): footer button, presenter's pause, request banner.
         in property <string> turn-label;
@@ -194,6 +198,8 @@ slint::slint! {
         in property <[AudioApp]> apps;
         callback app-toggled(string, bool);
         in-out property <int> priority-index: 1;
+        in-out property <int> codec-index;
+        callback codec-changed(int);
         in property <string> upload-text: "Ainda não medido. Clique em Medir antes de transmitir.";
         in property <bool> measuring;
         in property <bool> measured;
@@ -286,6 +292,25 @@ slint::slint! {
                 Text {
                     width: 558px;
                     text: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
+                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Formato do vídeo"; color: #a1a1aa; vertical-alignment: center; width: 150px; wrap: word-wrap; }
+                ComboBox {
+                    width: 240px;
+                    model: ["H.264", "H.265", "AV1", "VP9", "VP8"];
+                    enabled: !root.live && !root.starting;
+                    current-index <=> root.codec-index;
+                    accessible-label: "Formato do vídeo";
+                    accessible-description: "Vale na próxima transmissão. Se a placa ou quem assiste não aceitar, volta para H.264 e avisa.";
+                    selected => { root.codec-changed(self.current-index); }
+                }
+                Text {
+                    width: 558px;
+                    text: "Vale na próxima transmissão. Se a placa ou quem assiste não aceitar, volta para H.264 e avisa.";
                     color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
                 }
             }
@@ -459,8 +484,11 @@ slint::slint! {
                             spacing: 6px;
                             if p.can-pass: Button { text: "Passar a vez"; accessible-label: "Passar a vez para " + p.name; clicked => { root.act("passTurn", p.id); } }
                             if p.can-mute: Button { text: "Silenciar"; accessible-label: "Silenciar " + p.name + " para todos"; clicked => { root.act("muteForAll", p.id); } }
-                            if p.can-kick: Button { text: "Remover"; accessible-label: "Remover " + p.name + " da sessão"; clicked => { root.act("kick", p.id); } }
-                            if p.can-ban: Button { text: "Bloquear"; accessible-label: "Bloquear " + p.name + " nesta sessão"; clicked => { root.act("ban", p.id); } }
+                            if p.can-kick: Button { text: root.armed == "kick" + p.id ? "Confirmar remoção" : "Remover"; accessible-label: "Remover " + p.name + " da sessão"; clicked => { if root.armed == "kick" + p.id { root.armed = ""; root.act("kick", p.id); } else { root.armed = "kick" + p.id; } } }
+                            if p.can-ban: Button { text: root.armed == "ban" + p.id ? "Confirmar bloqueio" : "Bloquear"; accessible-label: "Bloquear " + p.name + " nesta sessão"; clicked => { if root.armed == "ban" + p.id { root.armed = ""; root.act("ban", p.id); } else { root.armed = "ban" + p.id; } } }
+                            if p.can-ban && p.role == "": Button { text: "Tornar moderador(a)"; accessible-label: "Tornar " + p.name + " moderador(a)"; clicked => { root.act("promote", p.id); } }
+                            if p.can-ban && p.role == "moderador(a)": Button { text: "Tirar moderação"; accessible-label: "Tirar moderação de " + p.name; clicked => { root.act("demote", p.id); } }
+                            if p.can-ban: Button { text: root.armed == "own" + p.id ? "Confirmar passar a dona" : "Passar a dona"; accessible-label: "Passar a posse da sessão para " + p.name; clicked => { if root.armed == "own" + p.id { root.armed = ""; root.act("transferOwner", p.id); } else { root.armed = "own" + p.id; } } }
                         }
                     }
                 }
@@ -1028,7 +1056,7 @@ fn render_people(a: &App) {
     a.set_people(std::rc::Rc::new(slint::VecModel::from(rows)).into());
 }
 
-/// ponytail: redrawn per session snapshot only; an expired grant shows "Transmitir agora" until the next one.
+/// Redrawn per session snapshot and once a second, so an expired grant drops on its own.
 fn render_turn(a: &App) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let t = SESSION.with(|s| {
@@ -1053,7 +1081,7 @@ fn on_event(a: &App, m: serde_json::Value) {
         }
         "chat" => {
             CHAT.with(|c| {
-                c.push(crate::room::chat_line(&m).into());
+                c.push(crate::room::chat_line(&m, crate::room::tz_bias()).into());
                 if c.row_count() > 300 {
                     c.remove(0); // web keeps the last 300 too
                 }
@@ -1075,6 +1103,11 @@ fn on_event(a: &App, m: serde_json::Value) {
 
 /// web/stream.js PRIORITIES, in the ComboBox order; saved by name, balanced when unknown.
 const PRIORITIES: [&str; 3] = ["quality", "balanced", "fps"];
+const CODECS: [&str; 5] = ["h264", "h265", "av1", "vp9", "vp8"];
+
+fn codec_path() -> std::path::PathBuf {
+    audio_off_path().with_file_name("native-codec.txt")
+}
 
 fn priority_path() -> std::path::PathBuf {
     audio_off_path().with_file_name("native-priority.txt")
@@ -1128,13 +1161,13 @@ fn priority_index(saved: &str) -> i32 {
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
     let mut a = vec!["--server".to_string(), server.into(), "--name".into(), name.into(), "--audio".into(), audio.into(), "--exit-on-stdin-eof".into()];
     a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
-    a.extend(["--priority".to_string(), priority.into()]);
+    a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into()]);
     a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(src.args());
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
@@ -1153,7 +1186,9 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
                 let _ = app.upgrade_in_event_loop(move |a| on_event(&a, m));
             } else if let Some(n) = line.strip_prefix("Aviso: ") {
                 let n = n.to_string();
-                let _ = app.upgrade_in_event_loop(move |a| a.set_status(n.into()));
+                // Stacked under the current status, so a second notice does not hide the first.
+                let _ = app.upgrade_in_event_loop(move |a| a.set_status(format!("{}
+{n}", a.get_status()).into()));
             }
         }
         let _ = app.upgrade_in_event_loop(|a| {
@@ -1218,11 +1253,26 @@ pub fn run(args: &Args) {
     app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
     app.set_source_index(first as i32);
     app.set_name(args.name.clone().into());
-    // ponytail: the output list is read once at start; a device plugged in later needs a restart.
-    let outs = crate::voice::outputs();
-    let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
-    app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
-    OUTS.with(|o| *o.borrow_mut() = outs.into_iter().map(|(id, _)| id).collect());
+    // Output list re-read every 3 s so a device plugged in later shows up; selection kept by id.
+    let set_outs = {
+        let app = app.as_weak();
+        move || {
+            let Some(app) = app.upgrade() else { return };
+            let outs = crate::voice::outputs();
+            let ids: Vec<String> = outs.iter().map(|(id, _)| id.clone()).collect();
+            if OUTS.with(|o| *o.borrow() == ids) && app.get_outputs().row_count() > 0 {
+                return;
+            }
+            let cur = OUTS.with(|o| o.borrow().get((app.get_output_index() - 1).max(-1) as usize).cloned());
+            let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
+            app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
+            app.set_output_index(cur.and_then(|c| ids.iter().position(|i| *i == c)).map_or(0, |i| i as i32 + 1));
+            OUTS.with(|o| *o.borrow_mut() = ids);
+        }
+    };
+    set_outs();
+    let outs_timer = slint::Timer::default();
+    outs_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(3), set_outs);
 
     let renders = Arc::new(AtomicU64::new(0));
     {
@@ -1310,6 +1360,13 @@ pub fn run(args: &Args) {
         let (server, weak) = (args.server.clone(), app.as_weak());
         app.on_measure(move || measure_upload(server.clone(), weak.clone()));
     }
+    let saved = std::fs::read_to_string(codec_path()).unwrap_or_default();
+    app.set_codec_index(CODECS.iter().position(|c| *c == saved.trim()).unwrap_or(0) as i32);
+    app.on_codec_changed(|i| {
+        let path = codec_path();
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(&path, CODECS[i.clamp(0, 4) as usize]);
+    });
     app.set_priority_index(priority_index(&std::fs::read_to_string(priority_path()).unwrap_or_default()));
     {
         let child = child.clone();
@@ -1356,7 +1413,7 @@ pub fn run(args: &Args) {
                 return;
             }
             let Some(src) = src_of(a.get_source_index()) else { return };
-            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], weak.clone()) {
+            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], weak.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.borrow_mut() = Some(c);
@@ -1436,7 +1493,6 @@ pub fn run(args: &Args) {
     }
     {
         let child = child.clone();
-        // ponytail: no confirm() before Remover/Bloquear like the web; the buttons are explicit.
         app.on_act(move |action, id| {
             if let Some(c) = child.borrow_mut().as_mut() {
                 let v = match action.as_str() {
@@ -1485,6 +1541,17 @@ pub fn run(args: &Args) {
         timers.push(t);
     }
 
+    {
+        let t = slint::Timer::default();
+        let weak = app.as_weak();
+        t.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            if let Some(a) = weak.upgrade() {
+                render_turn(&a);
+            }
+        });
+        timers.push(t);
+    }
+
     if let Some(secs) = args.bench {
         let t = slint::Timer::default();
         let (frames, renders) = (frames.clone(), renders.clone());
@@ -1525,6 +1592,13 @@ pub fn run(args: &Args) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codecs_parse() {
+        for c in super::CODECS {
+            assert!(crate::encode::Codec::parse(c).is_some(), "{c}");
+        }
+    }
 
     #[test]
     fn priority_saved_by_name() {
