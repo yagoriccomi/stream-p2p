@@ -435,7 +435,7 @@ fn main() {
                     let from = m["from"].as_str().unwrap_or_default().to_string();
                     let Some(p) = peers.get_mut(&from) else { continue };
                     if let Answer::Refused(why) = p.signal(&m["data"]) {
-                        let was = p.profile;
+                        let was = p.plid;
                         if p.codec != Codec::H264 {
                             // One encoder for everyone: this viewer does not decode the chosen
                             // format, so all fall back to H.264, which every browser decodes.
@@ -458,14 +458,14 @@ fn main() {
                             }
                             continue;
                         }
-                        if was == Profile::ConstrainedBaseline {
+                        if was == Profile::ConstrainedBaseline.level_id() {
                             eprintln!("espectador {}: recusou H.264 42e01f ({why}); desistindo dele", &from[..from.len().min(6)]);
                             peers.remove(&from);
                             continue;
                         }
                         // One encoder for everyone: constrained baseline decodes in any H.264 decoder,
                         // so switching the encoder keeps the other viewers working.
-                        eprintln!("espectador {}: formato recusado ({:06x}: {why}), usando H.264 42e01f", &from[..from.len().min(6)], was.level_id());
+                        eprintln!("espectador {}: formato recusado ({:06x}: {why}), usando H.264 42e01f", &from[..from.len().min(6)], was);
                         if profile != Profile::ConstrainedBaseline {
                             profile = Profile::ConstrainedBaseline;
                             let (sw, bps, codec) = (enc.software, enc.bitrate, enc.codec);
@@ -479,7 +479,7 @@ fn main() {
                         let (np, data) = Peer::offer(&from, addr, &relays.candidates(), enc.codec, profile, &offered);
                         signaling.send(json!({"type": "signal", "to": from, "data": data}));
                         peers.insert(from, np);
-                        live.push(json!({"event": "fallback", "from": format!("{:06x}", was.level_id()), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
+                        live.push(json!({"event": "fallback", "from": format!("{was:06x}"), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
                     }
                 }
                 "vsignal" => vc.signal(m["from"].as_str().unwrap_or_default(), &m["data"], addr, &signaling),
