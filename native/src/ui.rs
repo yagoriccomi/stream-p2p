@@ -1076,7 +1076,9 @@ pub fn run(args: &Args) {
         timers.push(t);
     }
 
+    let _shell = crate::shell::attach(&app);
     app.run().unwrap();
+    crate::shell::detach();
     for c in [&child, &viewer] {
         if let Some(mut c) = c.borrow_mut().take() {
             let _ = c.kill();
