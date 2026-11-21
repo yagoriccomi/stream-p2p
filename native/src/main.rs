@@ -30,6 +30,7 @@ mod decode;
 mod encode;
 mod msvc_shim;
 mod net;
+mod pixel;
 mod room;
 mod rung;
 mod shell;
@@ -378,6 +379,9 @@ struct Counters {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("--render-screen") {
+        std::process::exit(pixel::main(&argv[1..])); // pixel tests: software render to PNG, no window
+    }
     if let Some(code) = shell::main(&argv) {
         std::process::exit(code); // slice 9: the app (CLI, deep link, tray), not the presenter
     }

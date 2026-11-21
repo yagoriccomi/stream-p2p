@@ -25,6 +25,8 @@ turn-client-proto = "0.7"
 url = "2"
 base64 = "0.23"
 minisign-verify = "0.3"
+# --render-screen (pixel.rs): PNG of the software renderer; already in the tree under slint's image.
+png = "0.18"
 
 [dependencies.windows]
 version = "0.62"

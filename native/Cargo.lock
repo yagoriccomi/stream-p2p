@@ -4509,6 +4509,7 @@ dependencies = [
  "minisign-verify",
  "native-tls",
  "opus1",
+ "png",
  "raw-window-handle",
  "serde_json",
  "slint",
