@@ -150,6 +150,7 @@ slint::slint! {
         default-font-family: Tokens.font;
         min-width: root.live ? 1440px : 1000px;
         min-height: 820px;
+        in-out property <string> screen: "home"; // "home" | "entrar" | "sessao"
         in property <image> video;
         in property <bool> has-video;
         in property <[string]> sources;
@@ -225,6 +226,40 @@ slint::slint! {
         }
         // Push-to-talk only while the window has focus: switching away releases V (no stuck mic).
         focus-lost => { if (root.ptt-down) { root.ptt-down = false; root.voice-changed(); } }
+        // Router (ticket 09a): web flow Home -> Entrar -> Sessão. The session stays instantiated
+        // (visible toggles) so `preview` keeps its position binding for the swapchain.
+        if root.screen == "home": Rectangle {
+            VerticalLayout {
+                alignment: center;
+                spacing: 16px;
+                padding: 40px;
+                Text { text: "STREAM P2P"; font-size: 48px; font-weight: 900; color: #f2f2f4; horizontal-alignment: center; accessible-role: text; }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 12px;
+                    PrimaryButton { text: "Transmitir"; clicked => { root.screen = "sessao"; } }
+                    PrimaryButton { text: "Assistir"; clicked => { root.screen = "entrar"; } }
+                }
+            }
+        }
+        if root.screen == "entrar": Rectangle {
+            VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                padding: 40px;
+                Text { text: "Assistir"; font-size: 22px; font-weight: 700; color: #f2f2f4; horizontal-alignment: center; accessible-role: text; }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 12px;
+                    LineEdit { width: 300px; text <=> root.watch-code; placeholder-text: "abcd-ef ou o link do convite"; accessible-label: "Código da sessão"; accepted => { root.watch(); } }
+                    PrimaryButton { text: "Assistir"; clicked => { root.watch(); } }
+                    Button { text: "Voltar"; clicked => { root.screen = "home"; } }
+                }
+                Text { text: root.status; color: #a1a1aa; horizontal-alignment: center; wrap: word-wrap; accessible-role: text; }
+            }
+        }
+        Rectangle {
+        visible: root.screen == "sessao";
         VerticalLayout {
             x: 0;
             width: root.live ? 1000px : parent.width; // the side panel (6b) takes the rest while live
@@ -397,8 +432,9 @@ slint::slint! {
                 }
             }
         }
+        }
         // Side panel (web .side): people, then chat. Only while live: the session exists then.
-        if root.live: Rectangle {
+        if root.live && root.screen == "sessao": Rectangle {
             x: 1000px;
             width: parent.width - 1000px;
             background: #0a0a0b;
@@ -1183,6 +1219,7 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
                     a.set_invite(url.into());
                     a.set_starting(false);
                     a.set_live(true);
+                    a.set_screen("sessao".into());
                     a.set_status("Ao vivo. Mande o convite para quem vai assistir.".into());
                 });
             } else if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
@@ -1256,6 +1293,9 @@ pub fn run(args: &Args) {
     app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
     app.set_source_index(first as i32);
     app.set_name(args.name.clone().into());
+    if args.bench.is_some() {
+        app.set_screen("sessao".into()); // the bench measures the preview
+    }
     // Output list re-read every 3 s so a device plugged in later shows up; selection kept by id.
     let set_outs = {
         let app = app.as_weak();

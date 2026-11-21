@@ -13,7 +13,7 @@ slint::slint! {
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"])];
+pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"]), ("home", &["padrao"]), ("entrar", &["padrao"]), ("sessao", &["padrao", "aovivo"])];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -60,19 +60,39 @@ pub fn main(argv: &[String]) -> i32 {
     }
 }
 
+/// Builds the screen and calls `$f(ui)`: the catalog, or the app router (ticket 09a) forced to it.
+macro_rules! with_ui {
+    ($screen:expr, $state:expr, $f:expr) => {
+        match $screen {
+            "catalogo" => {
+                let c = Catalog::new().map_err(|e| e.to_string())?;
+                c.set_state($state.into());
+                $f(c)
+            }
+            s => {
+                let a = crate::ui::App::new().map_err(|e| e.to_string())?;
+                a.set_screen(s.into());
+                a.set_live($state == "aovivo");
+                $f(a)
+            }
+        }
+    };
+}
+
 /// Straight RGBA, W*H*4 bytes.
 pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    let _ = slint::platform::set_platform(Box::new(Headless(window.clone()))); // Err only when already set (tests)
+    // One window per thread: the platform is set once, so later renders (tests) must reuse its window.
+    thread_local!(static WIN: Rc<MinimalSoftwareWindow> = {
+        let w = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let _ = slint::platform::set_platform(Box::new(Headless(w.clone())));
+        w
+    });
+    let window = WIN.with(|w| w.clone());
     window.set_size(slint::PhysicalSize::new(W, H));
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+    with_ui!(screen, state, |ui| draw(&window, ui))
+}
+
+fn draw(window: &MinimalSoftwareWindow, ui: impl ComponentHandle) -> Result<Vec<u8>, String> {
     ui.show().map_err(|e| e.to_string())?;
     let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
     window.draw_if_needed(|r| {
@@ -87,14 +107,10 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
 fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     slint::BackendSelector::new().renderer_name("skia-software".into()).select().map_err(|e| e.to_string())?;
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+    with_ui!(screen, state, snapshot)
+}
+
+fn snapshot<C: ComponentHandle + 'static>(ui: C) -> Result<Vec<u8>, String> {
     ui.window().set_size(slint::PhysicalSize::new(W, H));
     let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
     let (o, weak) = (out.clone(), ui.as_weak());
@@ -137,5 +153,17 @@ mod tests {
         assert_eq!(px.len(), (super::W * super::H * 4) as usize);
         assert_eq!(&px[..4], &[0x0a, 0x0a, 0x0b, 0xff]); // Tokens.bg no canto
         assert!(px.chunks(4).any(|p| p[..3] == [0x7f, 0x00, 0xff])); // botão primary pintado
+    }
+
+    #[test]
+    fn router_screens_differ() {
+        let home = super::render("home", "padrao").unwrap();
+        let entrar = super::render("entrar", "padrao").unwrap();
+        let sessao = super::render("sessao", "padrao").unwrap();
+        let blank = |p: &[u8]| p.chunks(4).all(|c| c == &p[..4]);
+        assert!(!blank(&home) && !blank(&entrar) && !blank(&sessao), "tela vazia");
+        assert!(home != entrar, "home==entrar");
+        assert!(entrar != sessao, "entrar==sessao");
+        assert!(home != sessao, "home==sessao");
     }
 }
