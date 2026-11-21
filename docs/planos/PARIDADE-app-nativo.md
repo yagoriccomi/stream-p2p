@@ -57,3 +57,7 @@ ative-device.txt`). Migrar o `device` do Tauri: fatia 12 |
 **Contagem:** feito 42 · some 4 · pendente 0 · falta 0.
 
 **Antes de fechar a fatia:** as evidências estão em branches empilhadas e ainda não juntadas. Conferir de novo depois do merge, porque itens como o 34 (mic na bandeja × voz da 6a) só fecham juntos.
+
+## Controles só da web, visíveis no app e ainda sem ação (pixel, 2026-11-21)
+
+A tela nativa copia a web pixel a pixel, então mostra controles que o app antigo não tinha. Estes callbacks existem no Slint mas não fazem nada ainda: `stream-volume-changed`, `stream-mute-toggled`, `pick-mic`, `mic-gain-changed`, `rule-toggled`, `end-all`, `pick-latency`, `app-check`, `category-changed`, `upload-edited`, `audio-toggled` (2×), `download-app`. Ligar cada um ou esconder antes de entregar.
