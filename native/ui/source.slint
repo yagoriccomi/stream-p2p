@@ -134,7 +134,7 @@ export component SourceDialog inherits Rectangle {
             SectionTitle { text: "PRIORIZAR"; }
             HorizontalLayout {
                 alignment: LayoutAlignment.start;
-                Segmented { width: 270px; label: "Qualidade"; items: modes; current <=> root.mode; changed(i) => { root.mode-changed(i); } }
+                Segmented { label: "Qualidade"; items: modes; current <=> root.mode; changed(i) => { root.mode-changed(i); } }
             }
             VerticalLayout {
                 spacing: 8px;

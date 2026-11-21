@@ -258,7 +258,9 @@ export component Segmented inherits Rectangle {
         spacing: 3px;
         for it[i] in root.items: Rectangle {
             height: root.item-h;
-            width: (root.width - 8px - (root.items.length - 1) * 3px) / root.items.length;
+            // .seg button: flex 1, padding 0 12px; largura mínima = conteúdo.
+            min-width: txt.preferred-width + 24px;
+            horizontal-stretch: 1;
             border-radius: Tokens.r-seg;
             background: i == root.current ? Tokens.seg-on : transparent;
             border-width: i == root.current ? 1px : 0;
@@ -269,7 +271,7 @@ export component Segmented inherits Rectangle {
             accessible-checked: i == root.current;
             accessible-action-default => { root.current = i; root.changed(i); }
             TouchArea { mouse-cursor: pointer; clicked => { root.current = i; root.changed(i); } }
-            Text {
+            txt := Text {
                 text: it;
                 font-weight: 600;
                 font-size: root.item-h < 40px ? 13px : Tokens.font-size;
