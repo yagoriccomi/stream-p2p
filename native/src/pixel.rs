@@ -8,12 +8,34 @@ use std::rc::Rc;
 
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
+    import { HomeScreen, JoinScreen } from "ui/home.slint";
+    // Telas não herdam Window (o roteador as embute); aqui só as envelopa para renderizar.
+    export component HomeShot inherits Window {
+        width: 1280px; height: 800px;
+        in property <string> net-state <=> s.net-state;
+        in property <string> net-text <=> s.net-text;
+        in property <string> cap-state <=> s.cap-state;
+        in property <string> cap-text <=> s.cap-text;
+        in property <string> create-error <=> s.create-error;
+        s := HomeScreen {}
+    }
+    export component JoinShot inherits Window {
+        width: 1280px; height: 800px;
+        in-out property <string> code <=> s.code;
+        in-out property <bool> code-shown <=> s.code-shown;
+        in-out property <int> voice <=> s.voice;
+        s := JoinScreen {}
+    }
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"])];
+pub const SCREENS: &[(&str, &[&str])] = &[
+    ("catalogo", &["padrao", "erro"]),
+    ("home", &["padrao", "dots-ruins", "erro"]),
+    ("entrar", &["padrao", "ouvir-olho"]),
+];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -60,19 +82,54 @@ pub fn main(argv: &[String]) -> i32 {
     }
 }
 
+/// Builds `screen` forced into `state` and hands it to `$f` (generic over the component type).
+macro_rules! with_screen {
+    ($screen:expr, $state:expr, $f:expr) => {{
+        let st: &str = $state;
+        let e = |e: slint::PlatformError| e.to_string();
+        match $screen {
+            "catalogo" => {
+                let c = Catalog::new().map_err(e)?;
+                c.set_state(st.into());
+                $f(c)
+            }
+            "home" => {
+                let c = HomeShot::new().map_err(e)?;
+                match st {
+                    "dots-ruins" => {
+                        c.set_net_state("warn".into());
+                        c.set_net_text("Conectando…".into());
+                        c.set_cap_state("bad".into());
+                        c.set_cap_text("Só assistir".into());
+                    }
+                    "erro" => c.set_create_error("Digite um apelido. Ele aparece para quem entrar.".into()),
+                    _ => {}
+                }
+                $f(c)
+            }
+            "entrar" => {
+                let c = JoinShot::new().map_err(e)?;
+                if st == "ouvir-olho" {
+                    c.set_code("ABCD-1234".into());
+                    c.set_code_shown(true);
+                    c.set_voice(1);
+                }
+                $f(c)
+            }
+            s => Err(format!("tela desconhecida: {s}")),
+        }
+    }};
+}
+
 /// Straight RGBA, W*H*4 bytes.
 pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let _ = slint::platform::set_platform(Box::new(Headless(window.clone()))); // Err only when already set (tests)
     window.set_size(slint::PhysicalSize::new(W, H));
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+    with_screen!(screen, state, |ui| draw(&window, ui))
+}
+
+fn draw(window: &MinimalSoftwareWindow, ui: impl ComponentHandle) -> Result<Vec<u8>, String> {
     ui.show().map_err(|e| e.to_string())?;
     let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
     window.draw_if_needed(|r| {
@@ -87,14 +144,10 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
 fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     slint::BackendSelector::new().renderer_name("skia-software".into()).select().map_err(|e| e.to_string())?;
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+    with_screen!(screen, state, snapshot)
+}
+
+fn snapshot<C: ComponentHandle + 'static>(ui: C) -> Result<Vec<u8>, String> {
     ui.window().set_size(slint::PhysicalSize::new(W, H));
     let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
     let (o, weak) = (out.clone(), ui.as_weak());

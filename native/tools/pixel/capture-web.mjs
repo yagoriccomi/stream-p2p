@@ -79,11 +79,50 @@ const srv = http.createServer((q, r) => {
 }).listen(0);
 
 const SCREENS = {
-  home: { url: '/', states: { padrao: () => {
-    document.getElementById('ready-net').className = 'dot ok';
-    document.getElementById('ready-net-text').textContent = 'Online';
-    document.getElementById('bot-add').hidden = true;
-  } } },
+  home: { url: '/', states: {
+    padrao: () => {
+      document.getElementById('ready-net').className = 'dot ok';
+      document.getElementById('ready-net-text').textContent = 'Online';
+      document.getElementById('bot-add').hidden = true;
+      document.getElementById('banner-install').hidden = true; // PWA aparece só no Chrome; o app não tem.
+    },
+    // rede conectando (warn) e captura indisponível (bad), como app.js:1363-1367.
+    'dots-ruins': () => {
+      document.getElementById('ready-net').className = 'dot warn';
+      document.getElementById('ready-net-text').textContent = 'Conectando…';
+      document.getElementById('ready-cap').className = 'dot bad';
+      document.getElementById('ready-cap-text').textContent = 'Só assistir';
+      document.getElementById('bot-add').hidden = true;
+      document.getElementById('banner-install').hidden = true; // PWA aparece só no Chrome; o app não tem.
+    },
+    // fieldError('create-name', 'create-err', 400, …) de app.js:454, sem o foco.
+    erro: () => {
+      document.getElementById('ready-net').className = 'dot ok';
+      document.getElementById('ready-net-text').textContent = 'Online';
+      document.getElementById('bot-add').hidden = true;
+      document.getElementById('banner-install').hidden = true; // PWA aparece só no Chrome; o app não tem.
+      const i = document.getElementById('create-name'), b = document.getElementById('create-err');
+      i.setAttribute('aria-invalid', 'true');
+      b.innerHTML = '<span class="chip-code">400</span><span>Digite um apelido. Ele aparece para quem entrar.</span>';
+      b.hidden = false;
+    },
+  } },
+  entrar: { url: '/', states: {
+    padrao: () => {
+      document.querySelector('[data-screen="home"]').hidden = true;
+      document.querySelector('[data-screen="join"]').hidden = false;
+    },
+    // olho aberto (código visível) e opção "Só ouvir" marcada.
+    'ouvir-olho': () => {
+      document.querySelector('[data-screen="home"]').hidden = true;
+      document.querySelector('[data-screen="join"]').hidden = false;
+      const c = document.getElementById('join-code');
+      c.value = 'ABCD-1234';
+      document.querySelector('[data-eye="join-code"]').click();
+      const opts = document.querySelectorAll('.voice-opt');
+      opts[opts.length - 1].click();
+    },
+  } },
   catalogo: { url: '/catalogo.html', states: { padrao: () => {}, erro: () => {} } },
 };
 const sc = SCREENS[screen];
@@ -112,6 +151,7 @@ try {
     const box = e.dataset.cell === 'icons' ? e.getBoundingClientRect() : r;
     return { name: e.dataset.cell, x: Math.floor(box.x) - 6, y: Math.floor(box.y) - 6, w: Math.ceil(box.width) + 12, h: Math.ceil(box.height) + 12 };
   }));
+  if (process.env.RECTS) console.log(JSON.stringify(await page.evaluate((sel) => [...document.querySelectorAll(sel)].filter((e) => e.offsetParent || e.tagName === 'MAIN').map((e) => { const r = e.getBoundingClientRect(), c = getComputedStyle(e); return [e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (e.className?.baseVal === undefined && e.className ? '.' + e.className.replace(/ /g, '.') : ''), Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height), c.fontSize, c.fontWeight, (e.childElementCount ? '' : e.textContent.slice(0, 30))]; }), process.env.RECTS)).replace(/\],\[/g, ']\n['));
   await page.screenshot({ path: out });
   if (cells.length) fs.writeFileSync(`${out}.cells.json`, JSON.stringify(cells, null, 1));
   console.log(`${out} ${W}x${H} fontes: ${fams.join(', ') || '(nenhuma)'}${cells.length ? ` recortes: ${cells.length}` : ''}`);
