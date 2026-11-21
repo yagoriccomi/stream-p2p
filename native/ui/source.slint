@@ -22,7 +22,7 @@ component Section inherits Rectangle {
     background: #ffffff09;
     border-width: 1px;
     border-color: Tokens.glass-line;
-    VerticalLayout { padding: Tokens.section-pad; spacing: Tokens.section-gap; @children }
+    VerticalLayout { padding: Tokens.section-pad + 1px; spacing: Tokens.section-gap; @children }
 }
 
 // .src: cartão 2px, thumb 16:9 em raised, nome 13px.
@@ -114,8 +114,10 @@ export component SourceDialog inherits Rectangle {
             }
             // .src-grid: auto-fill minmax(160px, 1fr), gap 10.
             // ponytail: altura fixa por linha, sem rolagem interna (max-height 280 da web); adicionar ScrollView se passar de 2 linhas.
-            property <int> cols: max(1, floor((self.width + 10px) / 170px));
-            property <length> cw: (self.width - (cols - 1) * 10px) / cols;
+            // largura interna da seção: tira padding 14 + borda 1 de cada lado.
+            property <length> iw: self.width - 2 * (Tokens.section-pad + 1px);
+            property <int> cols: max(1, floor((iw + 10px) / 170px));
+            property <length> cw: (iw - (cols - 1) * 10px) / cols;
             Rectangle {
                 height: ceil(sources.length / cols) * (card-h + 10px) - 10px;
                 property <length> card-h: (cw - 20px) * 9 / 16 + 20px + 6px + 13px * 1.45;
