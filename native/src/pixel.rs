@@ -8,12 +8,13 @@ use std::rc::Rc;
 
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
+    export { SidePanelScreen } from "ui/side-panel.slint";
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"]), ("home", &["padrao"]), ("entrar", &["padrao"]), ("sessao", &["padrao", "aovivo"])];
+pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"]), ("home", &["padrao"]), ("entrar", &["padrao"]), ("sessao", &["padrao", "aovivo"]), ("painel", &["chat", "pessoas", "conexao", "escondido"])];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -66,6 +67,11 @@ macro_rules! with_ui {
         match $screen {
             "catalogo" => {
                 let c = Catalog::new().map_err(|e| e.to_string())?;
+                c.set_state($state.into());
+                $f(c)
+            }
+            "painel" => {
+                let c = SidePanelScreen::new().map_err(|e| e.to_string())?;
                 c.set_state($state.into());
                 $f(c)
             }
