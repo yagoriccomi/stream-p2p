@@ -67,6 +67,7 @@ impl Render {
 
 slint::slint! {
     import { Button, ComboBox, LineEdit, ListView, Palette, Slider } from "std-widgets.slint";
+    import { Tokens } from "ui/tokens.slint"; // embeds Inter/Archivo/JetBrains Mono (ticket 08)
 
     // Slice 6b: one row of the people panel (web .person: name, role, volume only for me, actions).
     export struct Person { id: string, name: string, you: bool, mic: bool, role: string, live: bool, vol: float,
@@ -146,6 +147,7 @@ slint::slint! {
     export component App inherits Window {
         title: "Stream P2P · Transmitir";
         background: #0a0a0b;
+        default-font-family: Tokens.font;
         min-width: root.live ? 1440px : 1000px;
         min-height: 820px;
         in property <image> video;
@@ -910,7 +912,8 @@ fn wgpu_setup(pool: bool) -> (ID3D11Device, ID3D11DeviceContext, Option<Target>)
     }
     slint::BackendSelector::new()
         .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Manual { instance, adapter, device: device.clone(), queue: queue.clone() })
-        .renderer_name(if pool && std::env::var_os("SP2P_SKIA").is_some() { "skia-wgpu" } else { "femtovg-wgpu" }.into())
+        // Skia by default (ticket 08: ~16% vs ~60% CPU core with the preview at 30+ fps; text closer to Chrome).
+        .renderer_name(if std::env::var_os("SP2P_FEMTOVG").is_some() { "femtovg-wgpu" } else { "skia-wgpu" }.into())
         .select()
         .expect("Slint sobre wgpu");
     if !pool {
@@ -1203,9 +1206,9 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
 }
 
 pub fn run(args: &Args) {
-    let mode = if std::env::var_os("SP2P_SKIA").is_some() { Render::Skia } else { args.render };
-    if mode == Render::Skia {
-        std::env::set_var("SP2P_SKIA", "1");
+    let mode = args.render; // SP2P_FEMTOVG=1 swaps only the renderer (swapchain mode included)
+    if mode == Render::Femtovg {
+        std::env::set_var("SP2P_FEMTOVG", "1");
     }
     let (d11, c11, target) = match mode {
         Render::Femtovg | Render::Skia => {
