@@ -85,6 +85,25 @@ const SCREENS = {
     document.getElementById('bot-add').hidden = true;
   } } },
   catalogo: { url: '/catalogo.html', states: { padrao: () => {}, erro: () => {} } },
+  palco: { url: '/', states: Object.fromEntries(['livre', 'sua-vez', 'vez-de', 'conectando', 'pausado', 'tocando'].map((s) => [s, s])) },
+};
+// Palco isolado (ticket 11): sessão visível, só o .stage; resto da sessão escondido. Nome fixo "Ana".
+// "tocando" = sem overlay, só o fundo (--glow + #000) onde o vídeo entra.
+const stageState = (s) => {
+  const $ = (id) => document.getElementById(id);
+  for (const el of document.querySelectorAll('[data-screen]')) el.hidden = el.dataset.screen !== 'session';
+  for (const el of document.body.children) if (el.matches('.banner')) el.style.display = 'none';
+  for (const el of document.querySelector('.session').children) if (!el.classList.contains('stage')) el.style.display = 'none';
+  $('ov-empty').hidden = !['livre', 'sua-vez', 'vez-de'].includes(s);
+  $('ov-connecting').hidden = s !== 'conectando';
+  $('ov-paused').hidden = s !== 'pausado';
+  $('ov-empty-title').textContent = s === 'sua-vez' ? 'Sua vez' : s === 'vez-de' ? 'Vez de Ana' : 'Palco livre';
+  $('ov-empty-text').textContent = s === 'vez-de' ? 'Ana tem até 1 minuto para começar.' : 'Um de cada vez.';
+  $('ov-stream').hidden = s === 'vez-de';
+  $('ov-paused-text').textContent = 'Ana pausou. O vídeo volta sozinho.';
+  // Um recorte [data-cell] por filho visível do overlay (título, texto, botão, ícone).
+  for (const ov of document.querySelectorAll('.stage .overlay:not([hidden])'))
+    for (const [i, c] of [...ov.children].entries()) if (!c.hidden) Object.assign(c.dataset, { cell: `${ov.id}-${i}`, self: '' });
 };
 const sc = SCREENS[screen];
 if (!sc?.states[state]) { console.error(`tela/estado desconhecido: ${screen} ${state}`); srv.close(); process.exit(2); }
@@ -99,7 +118,7 @@ try {
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
   await page.goto(`http://localhost:${srv.address().port}${sc.url}`, { waitUntil: 'networkidle0' });
   await page.addStyleTag({ content: '#conn{display:none!important} *{caret-color:transparent!important}' + (process.env.EXTRA_CSS ?? '') });
-  await page.evaluate(sc.states[state]);
+  await (screen === 'palco' ? page.evaluate(stageState, state) : page.evaluate(sc.states[state]));
   const fams = await page.evaluate(async () => {
     await document.fonts.ready;
     await Promise.all([...document.fonts].map((f) => (f.status === 'loading' ? f.loaded.catch(() => {}) : 0)));
@@ -108,7 +127,7 @@ try {
   if (!fams.length) console.warn('AVISO: nenhuma web font carregou (offline?); o diff vai acusar a troca de fonte');
   const cells = await page.evaluate(() => [...document.querySelectorAll('[data-cell]')].map((e) => {
     // Recorte = caixa do primeiro filho (o componente) + 6px de folga para anel e antialias.
-    const r = (e.firstElementChild ?? e).getBoundingClientRect();
+    const r = (('self' in e.dataset ? e : e.firstElementChild) ?? e).getBoundingClientRect();
     const box = e.dataset.cell === 'icons' ? e.getBoundingClientRect() : r;
     return { name: e.dataset.cell, x: Math.floor(box.x) - 6, y: Math.floor(box.y) - 6, w: Math.ceil(box.width) + 12, h: Math.ceil(box.height) + 12 };
   }));

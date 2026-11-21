@@ -1,0 +1,100 @@
+// Ticket 11: palco e overlays (web: .stage, #ov-empty, #ov-paused, #ov-connecting).
+// Autocontido: sem roteador nem sessão; estado por propriedades, callback ligado na junção.
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { Button, Display, Icon } from "components.slint";
+
+// --glow: duas elipses radiais (60%x70% em 12% 8%; 50%x60% em 96% 100%), transparentes a 60%.
+// ponytail: elipse via radial-gradient esticado no retângulo; trocar se o Slint ganhar posição/forma.
+export component StageGlow inherits Rectangle {
+    background: #000;
+    clip: true;
+    Rectangle {
+        x: parent.width * 0.12 - self.width / 2; y: parent.height * 0.08 - self.height / 2;
+        width: parent.width * 1.2; height: parent.height * 1.4;
+        background: @radial-gradient(circle, #7f00ff4d 0%, #7f00ff00 60%);
+    }
+    Rectangle {
+        x: parent.width * 0.96 - self.width / 2; y: parent.height - self.height / 2;
+        width: parent.width * 1.0; height: parent.height * 1.2;
+        background: @radial-gradient(circle, #7f00ff2e 0%, #7f00ff00 60%);
+    }
+}
+
+// .overlay: coluna centrada, gap 14, padding 96/24; painel lateral aberto soma 360 à direita.
+component Overlay inherits Rectangle {
+    in property <bool> dim;
+    in property <bool> side-open: true;
+    background: dim ? #0a0a0bc7 : transparent;
+    VerticalLayout {
+        alignment: center;
+        spacing: 14px;
+        padding-top: 96px; padding-bottom: 96px; padding-left: 24px;
+        padding-right: root.side-open ? 360px : 24px;
+        @children
+    }
+}
+
+component H2 inherits Rectangle {
+    in property <string> text;
+    height: Tokens.h2-size * 1.05;
+    // Chrome arredonda o topo da linha para cima; o Slint centrado fica 1px abaixo.
+    Text {
+        y: -1px; height: parent.height; width: parent.width;
+        text: root.text;
+        font-family: Tokens.title-75;
+        font-weight: 800;
+        font-size: Tokens.h2-size;
+        color: Tokens.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+component Muted inherits Text {
+    font-family: Tokens.font;
+    font-size: 16px;
+    color: Tokens.muted;
+    horizontal-alignment: center;
+    height: 23.2px; // 16px * 1.45
+    vertical-alignment: center;
+}
+
+// Palco completo: fundo + overlay do estado.
+// state: "livre" | "sua-vez" | "vez-de" | "conectando" | "pausado" | "tocando".
+export component Stage inherits Rectangle {
+    in property <string> state: "livre";
+    in property <string> name;          // quem tem a vez ou quem apresenta
+    in property <bool> can-capture: true;
+    in property <bool> side-open: true;
+    callback stream-clicked();
+    accessible-role: none;
+    StageGlow { }
+    if state == "livre" || state == "sua-vez" || state == "vez-de": Overlay {
+        side-open: root.side-open;
+        HorizontalLayout { alignment: center;
+            Display {
+                size: "md";
+                text: state == "sua-vez" ? "SUA VEZ" : state == "vez-de" ? ("VEZ DE " + root.name).to-uppercase() : "PALCO LIVRE";
+                horizontal-alignment: center;
+            }
+        }
+        Muted { text: state == "vez-de" ? root.name + " tem até 1 minuto para começar." : "Um de cada vez."; }
+        if root.can-capture && state != "vez-de": HorizontalLayout { alignment: center;
+            Button { text: "Mostrar tela"; kind: "primary"; size: "big"; has-icon: true; icon: Icons.screen-share; icon-size: "md"; clicked => { root.stream-clicked(); } }
+        }
+    }
+    if state == "pausado": Overlay {
+        dim: true; side-open: root.side-open;
+        HorizontalLayout { alignment: center; Icon { source: Icons.pause; size: "xl"; color: Tokens.warn; } }
+        H2 { text: "DEU UMA PAUSA"; }
+        Muted { text: root.name + " pausou. O vídeo volta sozinho."; }
+    }
+    if state == "conectando": Overlay {
+        dim: true; side-open: root.side-open;
+        HorizontalLayout { alignment: center; Icon { source: Icons.reconnect; size: "xl"; } }
+        H2 { text: "CARREGANDO…"; }
+        Muted { text: "Conectando."; }
+    }
+}

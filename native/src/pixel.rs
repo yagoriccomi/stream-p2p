@@ -8,12 +8,22 @@ use std::rc::Rc;
 
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
+    import { Stage } from "ui/stage.slint";
+    export component StageScreen inherits Window {
+        in property <string> state <=> s.state;
+        in property <string> name <=> s.name;
+        width: 1280px; height: 800px;
+        s := Stage { }
+    }
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"])];
+pub const SCREENS: &[(&str, &[&str])] = &[
+    ("catalogo", &["padrao", "erro"]),
+    ("palco", &["livre", "sua-vez", "vez-de", "conectando", "pausado", "tocando"]),
+];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -65,14 +75,23 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let _ = slint::platform::set_platform(Box::new(Headless(window.clone()))); // Err only when already set (tests)
     window.set_size(slint::PhysicalSize::new(W, H));
-    let ui = match screen {
+    match screen {
         "catalogo" => {
             let c = Catalog::new().map_err(|e| e.to_string())?;
             c.set_state(state.into());
-            c
+            draw(c, &window)
         }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+        "palco" => {
+            let c = StageScreen::new().map_err(|e| e.to_string())?;
+            c.set_state(state.into());
+            c.set_name("Ana".into());
+            draw(c, &window)
+        }
+        _ => Err(format!("tela desconhecida: {screen}")),
+    }
+}
+
+fn draw<C: ComponentHandle>(ui: C, window: &MinimalSoftwareWindow) -> Result<Vec<u8>, String> {
     ui.show().map_err(|e| e.to_string())?;
     let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
     window.draw_if_needed(|r| {
@@ -87,14 +106,23 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
 fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     slint::BackendSelector::new().renderer_name("skia-software".into()).select().map_err(|e| e.to_string())?;
-    let ui = match screen {
+    match screen {
         "catalogo" => {
             let c = Catalog::new().map_err(|e| e.to_string())?;
             c.set_state(state.into());
-            c
+            snap(c)
         }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+        "palco" => {
+            let c = StageScreen::new().map_err(|e| e.to_string())?;
+            c.set_state(state.into());
+            c.set_name("Ana".into());
+            snap(c)
+        }
+        _ => Err(format!("tela desconhecida: {screen}")),
+    }
+}
+
+fn snap<C: ComponentHandle + 'static>(ui: C) -> Result<Vec<u8>, String> {
     ui.window().set_size(slint::PhysicalSize::new(W, H));
     let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
     let (o, weak) = (out.clone(), ui.as_weak());
@@ -137,5 +165,15 @@ mod tests {
         assert_eq!(px.len(), (super::W * super::H * 4) as usize);
         assert_eq!(&px[..4], &[0x0a, 0x0a, 0x0b, 0xff]); // Tokens.bg no canto
         assert!(px.chunks(4).any(|p| p[..3] == [0x7f, 0x00, 0xff])); // botão primary pintado
+    }
+
+    #[test]
+    fn every_stage_state_renders() {
+        for st in ["livre", "sua-vez", "vez-de", "conectando", "pausado", "tocando"] {
+            let px = super::render("palco", st).unwrap();
+            assert_eq!(px.len(), (super::W * super::H * 4) as usize, "{st}");
+            let corner = ((super::H - 1) * super::W * 4) as usize; // canto inferior esquerdo, fora do glow (dim soma ~8)
+            assert!(px[corner..][..3].iter().all(|&c| c < 12), "{st}: palco escuro no canto");
+        }
     }
 }
