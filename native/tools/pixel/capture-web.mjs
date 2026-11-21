@@ -60,12 +60,55 @@ const catalog = (st) => [
     `<svg class="i xl" style="position:absolute;left:380px;top:0;color:var(--violet-text)"><use href="#i-screen-share"/></svg></div>`,
 ].join('\n');
 
+// Ticket 16: menus, avisos, faixas e modais, nas posições de Avisos em native/ui/overlays.slint.
+// Montados com o mesmo HTML que ui.js/app.js geram; modais abertos com showModal().
+const mi = (label, icon, red) => `<button type="button" role="menuitem"${red ? ' class="red"' : ''}>${ic(icon, 'sm')}${label}</button>`;
+const menu = (x, y, cell, head, items) => `<div data-cell="${cell}" style="position:absolute;left:${x}px;top:${y}px"><div class="menu" style="position:static;width:max-content">${head ? `<div class="menu-head"><span class="avatar">${head[1]}</span><span><b>${head[0]}</b>${head[2] ?? ''}</span></div>` : ''}${items.join('')}</div></div>`;
+const toast = (kind, code, title, why, acts = '') => `<div class="err${kind === 'error' ? '' : ` ${kind}`}"><div class="t">${ic(kind === 'ok' ? 'check' : kind === 'info' ? 'info' : 'alert', 'sm')}${code ? `<span class="chip-code">${code}</span>` : ''}<span>${title}</span></div>${why ? `<p class="why">${kind === 'error' ? '<b>Por quê: </b>' : ''}${why}</p>` : ''}<div class="acts">${acts}<button class="btn ghost" type="button">Fechar</button></div></div>`;
+const avisos = (st) => ({
+  menus: () => [
+    menu(40, 40, 'menu-pessoa', ['Ana Souza', 'AS', 'moderador(a)'], [mi('Silenciar', 'mic-off'), mi('Parar tela', 'stop'), mi('Rebaixar', 'moderator'), mi('Dar coroa', 'owner'), mi('Expulsar', 'remove-person', 1), mi('Banir', 'lock', 1)]),
+    menu(360, 40, 'menu-mais', null, [mi('Silenciar', 'mic-off'), mi('Passar vez', 'pass-turn'), mi('Promover', 'moderator'), mi('Expulsar', 'remove-person', 1)]),
+    menu(680, 40, 'menu-palco', null, [mi('Tela cheia', 'fullscreen'), mi('Métricas', 'stats'), mi('Chat', 'chat')]),
+  ].join(''),
+  toasts: () => `<div class="toasts">${[
+    toast('ok', '', 'Link copiado.'),
+    toast('info', '', 'Aviso', 'Você pediu a vez.'),
+    toast('info', 429, 'Devagar', 'Espere um pouco antes de tentar de novo.'),
+    toast('error', 423, 'Sessão trancada', 'O dono trancou a sala.', '<button class="btn primary" type="button">Tentar de novo</button>'),
+  ].map((t, i) => t.replace('<div class="err', `<div data-cell="toast-${i}" data-self class="err`)).join('')}</div>`,
+  faixas: () => `<div data-cell="banner">${index.match(/<div id="banner-update"[\s\S]*?<\/div>/)[0].replace(' hidden', '')}</div>`
+    + `<div data-cell="conn" style="position:absolute;top:120px;left:0;width:100%;display:flex;justify-content:center"><div class="conn" style="position:static;transform:none"><svg class="i sm"><use href="#i-reconnect"/></svg><span>Conectando…</span></div></div>`,
+  apelido: () => index.match(/<dialog id="dlg-rename"[\s\S]*?<\/dialog>/)[0],
+  passar: () => index.match(/<dialog id="dlg-pass"[\s\S]*?<\/dialog>/)[0],
+})[st]?.() ?? '';
+const AVISOS_JS = {
+  apelido: () => {
+    const d = document.getElementById('dlg-rename'); d.showModal();
+    document.getElementById('rename-input').setAttribute('aria-invalid', 'true');
+    const e = document.getElementById('rename-err'); e.hidden = false;
+    e.innerHTML = '<span class="chip-code">400</span><span>Escolha um apelido.</span>';
+    document.activeElement.blur(); d.dataset.cell = 'dialogo'; d.dataset.self = '';
+  },
+  passar: () => {
+    const d = document.getElementById('dlg-pass');
+    document.getElementById('pass-list').innerHTML = [['B', 'Bruno', 1], ['AS', 'Ana Souza'], ['C', 'Carla']].map(([i, n, q]) =>
+      `<button class="btn" type="button" style="justify-content: flex-start"><span class="avatar">${i}</span>${n}${q ? '<span class="badge role">pediu a vez</span>' : ''}</button>`).join('');
+    d.showModal(); document.activeElement.blur(); d.dataset.cell = 'dialogo'; d.dataset.self = '';
+  },
+};
+
 const index = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
 const pages = {
   '/catalogo.html': () => {
     const head = index.slice(0, index.indexOf('</head>'));
     const sprite = index.match(/<svg width="0" height="0"[\s\S]*?<\/svg>/)[0];
     return `${head}<style>body{background:var(--bg)!important;margin:0}</style></head><body>${sprite}${catalog(state)}</body></html>`;
+  },
+  '/avisos.html': () => {
+    const head = index.slice(0, index.indexOf('</head>'));
+    const sprite = index.match(/<svg width="0" height="0"[\s\S]*?<\/svg>/)[0];
+    return `${head}<style>body{background:var(--bg)!important;margin:0}</style></head><body>${sprite}${avisos(state)}</body></html>`;
   },
 };
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/json' };
@@ -85,6 +128,7 @@ const SCREENS = {
     document.getElementById('bot-add').hidden = true;
   } } },
   catalogo: { url: '/catalogo.html', states: { padrao: () => {}, erro: () => {} } },
+  avisos: { url: '/avisos.html', states: { menus: () => {}, toasts: () => {}, faixas: () => {}, ...AVISOS_JS } },
 };
 const sc = SCREENS[screen];
 if (!sc?.states[state]) { console.error(`tela/estado desconhecido: ${screen} ${state}`); srv.close(); process.exit(2); }
@@ -109,7 +153,7 @@ try {
   const cells = await page.evaluate(() => [...document.querySelectorAll('[data-cell]')].map((e) => {
     // Recorte = caixa do primeiro filho (o componente) + 6px de folga para anel e antialias.
     const r = (e.firstElementChild ?? e).getBoundingClientRect();
-    const box = e.dataset.cell === 'icons' ? e.getBoundingClientRect() : r;
+    const box = e.dataset.cell === 'icons' || 'self' in e.dataset ? e.getBoundingClientRect() : r;
     return { name: e.dataset.cell, x: Math.floor(box.x) - 6, y: Math.floor(box.y) - 6, w: Math.ceil(box.width) + 12, h: Math.ceil(box.height) + 12 };
   }));
   await page.screenshot({ path: out });

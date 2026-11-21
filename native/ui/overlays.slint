@@ -1,0 +1,375 @@
+// Ticket 16: menus, modais, avisos e faixas (web: .menu, dialog/.dlg, .err/.toasts, .conn, .banner).
+// Componentes autocontidos: callbacks declarados aqui e ligados na junção.
+// Alturas de texto seguem o line-height 1.45 da web (o Slint usaria a métrica da fonte).
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { Button, TextField, Icon, Badge } from "components.slint";
+
+export struct MenuItem { label: string, icon: image, red: bool }
+export struct ToastAction { label: string, primary: bool }
+export struct PassTarget { name: string, initials: string, asked: bool }
+
+// .chip-code: código em mono com borda da cor do texto.
+component ChipCode inherits Rectangle {
+    in property <string> text;
+    in property <color> fg;
+    width: ct.preferred-width + 14px;
+    height: 13px * 1.45 + 4px;
+    border-width: 1px;
+    border-radius: 6px;
+    border-color: root.fg;
+    ct := Text { text: root.text; font-family: Tokens.mono; font-size: 13px; font-weight: 500; color: root.fg; }
+}
+
+// .avatar (32px; 40px no cabeçalho do menu).
+component Avatar inherits Rectangle {
+    in property <string> text;
+    width: Tokens.avatar;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: Tokens.violet-soft;
+    Text { text: root.text; font-weight: 700; font-size: root.width == Tokens.avatar ? 14px : 16px; color: Tokens.violet-hover; }
+}
+
+// .menu: pessoa (com cabeçalho no botão direito, sem no "⋯") e palco.
+export component ContextMenu inherits Rectangle {
+    in property <[MenuItem]> items;
+    in property <string> head-name;
+    in property <string> head-initials;
+    in property <string> head-sub;
+    callback activated(int);
+    width: max(Tokens.menu-w, ml.preferred-width);
+    height: ml.preferred-height;
+    background: Tokens.glass-strong;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: Tokens.r-menu;
+    drop-shadow-offset-y: Tokens.shadow-menu-y;
+    drop-shadow-blur: Tokens.shadow-menu-blur;
+    drop-shadow-color: Tokens.shadow-menu;
+    accessible-role: list;
+    ml := VerticalLayout {
+        padding: 9px; // 8px + borda
+        spacing: 2px;
+        if root.head-name != "": HorizontalLayout {
+            padding-left: 8px; padding-right: 8px; padding-top: 6px; padding-bottom: 10px;
+            spacing: 10px;
+            alignment: start;
+            Avatar { text: root.head-initials; width: Tokens.avatar-menu; }
+            VerticalLayout {
+                alignment: center;
+                Text { text: root.head-name; font-size: 15px; height: 15px * 1.45; font-weight: 700; color: Tokens.text; vertical-alignment: center; }
+                if root.head-sub != "": Text { text: root.head-sub; font-size: 12px; height: 12px * 1.45; color: Tokens.muted; vertical-alignment: center; }
+            }
+        }
+        for it[i] in root.items: Rectangle {
+            height: Tokens.menu-item-h;
+            border-radius: 12px;
+            background: ta.has-hover || fs.has-focus ? (it.red ? #ff4d4d1f : Tokens.glass-fill) : transparent;
+            accessible-role: button;
+            accessible-label: it.label;
+            accessible-action-default => { root.activated(i); }
+            ta := TouchArea { clicked => { root.activated(i); } }
+            fs := FocusScope {
+                key-pressed(e) => {
+                    if (e.text == Key.Return || e.text == " ") { root.activated(i); return accept; }
+                    reject
+                }
+            }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px;
+                spacing: 10px;
+                alignment: start;
+                VerticalLayout { alignment: center; Icon { size: "sm"; source: it.icon; color: it.red ? Tokens.rec : Tokens.text; } }
+                Text { text: it.label; vertical-alignment: center; color: it.red ? Tokens.rec : Tokens.text; }
+            }
+        }
+    }
+}
+
+// .err (toast): kind "error" | "info" | "ok". Ações + "Fechar" sempre.
+// ponytail: pilha (máx. 4, novo no topo) e tempos (9 s; notify 4 s) ficam no Rust da junção, com um Timer por aviso.
+export component Toast inherits Rectangle {
+    in property <string> kind: "error";
+    in property <string> code;
+    in property <string> title;
+    in property <string> reason;
+    in property <[ToastAction]> actions;
+    callback action(int);
+    callback closed;
+    width: Tokens.toast-w;
+    height: tl.preferred-height;
+    background: Tokens.glass-strong;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: Tokens.r;
+    drop-shadow-offset-y: Tokens.shadow-err-y;
+    drop-shadow-blur: Tokens.shadow-err-blur;
+    drop-shadow-color: Tokens.shadow-err;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.title + (root.reason != "" ? ". " + root.reason : "");
+    property <color> edge: root.kind == "ok" ? Tokens.live : root.kind == "info" ? Tokens.violet-border : Tokens.error;
+    // border-left 4px: faixa colorida recortada pelo raio.
+    Rectangle {
+        x: 0; width: root.width; height: root.height;
+        border-radius: root.border-radius;
+        clip: true;
+        Rectangle { x: 0; width: 4px; background: root.edge; }
+    }
+    tl := VerticalLayout {
+        padding-left: 20px; padding-right: 17px; padding-top: 15px; padding-bottom: 15px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            height: 16px * 1.45;
+            VerticalLayout { alignment: center; Icon { size: "sm"; source: root.kind == "ok" ? Icons.check : root.kind == "info" ? Icons.info : Icons.alert; } }
+            if root.code != "": VerticalLayout { alignment: center; ChipCode { text: root.code; fg: root.kind == "info" ? Tokens.violet-text : Tokens.error; } }
+            Text { color: Tokens.text; text: root.title; font-weight: 700; vertical-alignment: center; }
+        }
+        if root.reason != "": HorizontalLayout {
+            alignment: start;
+            if root.kind == "error": Text { text: "Por quê: "; font-size: 14px; font-weight: 700; color: Tokens.chat; height: 14px * 1.45; vertical-alignment: center; }
+            Text { text: root.reason; font-size: 14px; color: Tokens.chat; wrap: word-wrap; height: 14px * 1.45; vertical-alignment: center; horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            alignment: start;
+            for a[i] in root.actions: Button { height: 40px; text: a.label; kind: a.primary ? "primary" : "default"; clicked => { root.action(i); } }
+            Button { height: 40px; text: "Fechar"; kind: "ghost"; clicked => { root.closed(); } }
+        }
+    }
+}
+
+// .toasts: coluna à direita, gap 10, novo no topo.
+export component ToastStack inherits VerticalLayout {
+    spacing: 10px;
+    alignment: end;
+    @children
+}
+
+// .conn: aviso de conexão preso ao topo, raio só embaixo.
+export component ConnBanner inherits Rectangle {
+    in property <string> text: "Conectando…";
+    width: cl.preferred-width;
+    height: cl.preferred-height;
+    background: Tokens.glass-strong;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    // border-top: 0 na web: cobre a linha de cima.
+    Rectangle { x: 1px; y: 0; width: parent.width - 2px; height: 1px; background: Tokens.glass-strong; }
+    cl := HorizontalLayout {
+        padding-left: 17px; padding-right: 17px; padding-top: 8px; padding-bottom: 9px;
+        spacing: 8px;
+        VerticalLayout { alignment: center; Icon { size: "sm"; source: Icons.reconnect; } }
+        Text { color: Tokens.text; text: root.text; font-size: 14px; height: 14px * 1.45; vertical-alignment: center; }
+    }
+}
+
+// .banner (nova versão).
+export component UpdateBanner inherits Rectangle {
+    in property <string> text: "Nova versão do Stream P2P disponível.";
+    callback reload;
+    callback dismissed;
+    height: 61px; // 10 + botão 40 + 10 + borda 1
+    background: Tokens.violet-soft;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.violet-border; }
+    HorizontalLayout {
+        height: 60px;
+        padding-left: 16px; padding-right: 16px; padding-top: 10px; padding-bottom: 10px;
+        spacing: 12px;
+        VerticalLayout { alignment: center; Icon { source: Icons.download; } }
+        Text { color: Tokens.text; text: root.text; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+        Button { height: 40px; text: "Recarregar"; kind: "primary"; clicked => { root.reload(); } }
+        Button { height: 40px; width: 44px; icon-only: true; has-icon: true; icon: Icons.close; kind: "ghost"; label: "Agora não"; clicked => { root.dismissed(); } }
+    }
+}
+
+// dialog + .dlg: casca com título, X e conteúdo (@children).
+export component Dialog inherits Rectangle {
+    in property <string> title;
+    callback close;
+    width: 640px;
+    height: dl.preferred-height;
+    background: Tokens.glass-strong;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: Tokens.r-lg;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    dl := VerticalLayout {
+        padding: Tokens.dlg-pad + 1px;
+        spacing: Tokens.dlg-gap;
+        HorizontalLayout {
+            spacing: 12px;
+            Text { color: Tokens.text;
+                text: root.title; font-family: Tokens.title-70; font-weight: 900;
+                font-size: Tokens.dlg-h2-size; vertical-alignment: center; horizontal-stretch: 1;
+            }
+            Button { icon-only: true; has-icon: true; icon: Icons.close; kind: "ghost"; label: "Fechar"; clicked => { root.close(); } }
+        }
+        @children
+    }
+}
+
+// #dlg-rename. Erro no formato de fieldError(): chip com o código + motivo.
+export component RenameDialog inherits Dialog {
+    in-out property <string> name;
+    in property <string> error-code;
+    in property <string> error;
+    callback save(string);
+    title: "MEU APELIDO";
+    VerticalLayout {
+        spacing: 8px;
+        Text { color: Tokens.text; text: "Apelido"; font-size: 14px; height: 14px * 1.45; font-weight: 600; vertical-alignment: center; }
+        TextField { text <=> root.name; invalid: root.error != ""; label: "Apelido"; accepted(t) => { root.save(t); } }
+    }
+    HorizontalLayout {
+        visible: root.error != "";
+        spacing: 8px;
+        alignment: start;
+        height: 14px * 1.45;
+        VerticalLayout { alignment: center; ChipCode { text: root.error-code; fg: Tokens.error; } }
+        Text { text: root.error; font-size: 14px; color: Tokens.error; vertical-alignment: center; }
+    }
+    Button { width: 640px - 2 * (Tokens.dlg-pad + 1px); text: "Salvar"; kind: "primary"; clicked => { root.save(root.name); } }
+}
+
+// #dlg-pass: lista de quem pode receber a vez (quem pediu primeiro).
+export component PassTurnDialog inherits Dialog {
+    in property <[PassTarget]> people;
+    callback pick(int);
+    title: "PASSAR A VEZ";
+    Text {
+        text: "A transmissão atual para e a pessoa escolhida tem 1 minuto para começar.";
+        font-size: 13px; height: 13px * 1.45; color: Tokens.muted; vertical-alignment: center;
+    }
+    VerticalLayout {
+        spacing: 6px;
+        if root.people.length == 0: Text { text: "Ninguém mais na sessão."; color: Tokens.muted; }
+        for p[i] in root.people: Rectangle {
+            height: Tokens.btn-h;
+            border-radius: Tokens.r;
+            border-width: 1px;
+            border-color: ta.has-hover ? Tokens.btn-line-hover : Tokens.btn-line;
+            background: Tokens.glass-fill;
+            accessible-role: button;
+            accessible-label: p.name;
+            accessible-action-default => { root.pick(i); }
+            ta := TouchArea { clicked => { root.pick(i); } }
+            HorizontalLayout {
+                padding-left: 17px; padding-right: 17px;
+                spacing: 8px;
+                alignment: start;
+                VerticalLayout { alignment: center; Avatar { text: p.initials; } }
+                Text { color: Tokens.text; text: p.name; font-weight: 600; vertical-alignment: center; y: -1px; }
+                if p.asked: VerticalLayout { alignment: center; Badge { text: "pediu a vez"; kind: "role"; } }
+            }
+        }
+    }
+}
+
+// Troca o confirm() da web (Dar coroa, Banir, Encerrar para todos, Atualizar na sessão).
+export component ConfirmDialog inherits Dialog {
+    in property <string> text;
+    in property <string> ok-text: "Confirmar";
+    in property <bool> danger;
+    callback answered(bool);
+    title: "CONFIRMAR";
+    close => { root.answered(false); }
+    Text { text: root.text; wrap: word-wrap; color: Tokens.chat; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button { text: "Cancelar"; kind: "ghost"; clicked => { root.answered(false); } }
+        Button { text: root.ok-text; kind: root.danger ? "danger" : "primary"; clicked => { root.answered(true); } }
+    }
+}
+
+// dialog::backdrop: fundo escurecido que fecha ao clicar fora.
+export component Backdrop inherits Rectangle {
+    callback dismissed;
+    background: Tokens.backdrop;
+    TouchArea { clicked => { root.dismissed(); } }
+    @children
+}
+
+// Tela de pixel "avisos": mesmas posições de AVISOS em tools/pixel/capture-web.mjs.
+export component Avisos inherits Window {
+    in property <string> state: "menus"; // "menus" | "toasts" | "faixas" | "apelido" | "passar"
+    width: 1280px;
+    height: 800px;
+    background: Tokens.bg;
+    default-font-family: Tokens.font;
+    default-font-size: Tokens.font-size;
+
+    if root.state == "menus": Rectangle {
+        ContextMenu {
+            x: 40px; y: 40px;
+            head-name: "Ana Souza"; head-initials: "AS"; head-sub: "moderador(a)";
+            items: [
+                { label: "Silenciar", icon: Icons.mic-off },
+                { label: "Parar tela", icon: Icons.stop },
+                { label: "Rebaixar", icon: Icons.moderator },
+                { label: "Dar coroa", icon: Icons.owner },
+                { label: "Expulsar", icon: Icons.remove-person, red: true },
+                { label: "Banir", icon: Icons.lock, red: true },
+            ];
+        }
+        ContextMenu {
+            x: 360px; y: 40px;
+            items: [
+                { label: "Silenciar", icon: Icons.mic-off },
+                { label: "Passar vez", icon: Icons.pass-turn },
+                { label: "Promover", icon: Icons.moderator },
+                { label: "Expulsar", icon: Icons.remove-person, red: true },
+            ];
+        }
+        // "stats" não existe no sprite da web: o ícone some lá também.
+        ContextMenu {
+            x: 680px; y: 40px;
+            items: [
+                { label: "Tela cheia", icon: Icons.fullscreen },
+                { label: "Métricas" },
+                { label: "Chat", icon: Icons.chat },
+            ];
+        }
+    }
+    if root.state == "toasts": ToastStack {
+        x: 1280px - 16px - Tokens.toast-w; y: 0; width: Tokens.toast-w; height: 800px - 16px;
+        Toast { kind: "ok"; title: "Link copiado."; }
+        Toast { kind: "info"; title: "Aviso"; reason: "Você pediu a vez."; }
+        Toast { kind: "info"; code: "429"; title: "Devagar"; reason: "Espere um pouco antes de tentar de novo."; }
+        Toast {
+            code: "423"; title: "Sessão trancada"; reason: "O dono trancou a sala.";
+            actions: [{ label: "Tentar de novo", primary: true }];
+        }
+    }
+    if root.state == "faixas": Rectangle {
+        UpdateBanner { x: 0; y: 0; width: 1280px; }
+        ConnBanner { x: (1280px - self.width) / 2; y: 120px; }
+    }
+    if root.state == "apelido": Backdrop {
+        RenameDialog {
+            x: (1280px - self.width) / 2; y: (800px - self.height) / 2;
+            name: ""; error-code: "400"; error: "Escolha um apelido.";
+        }
+    }
+    if root.state == "passar": Backdrop {
+        PassTurnDialog {
+            x: (1280px - self.width) / 2; y: (800px - self.height) / 2;
+            people: [
+                { name: "Bruno", initials: "B", asked: true },
+                { name: "Ana Souza", initials: "AS" },
+                { name: "Carla", initials: "C" },
+            ];
+        }
+    }
+}
