@@ -60,12 +60,34 @@ const catalog = (st) => [
     `<svg class="i xl" style="position:absolute;left:380px;top:0;color:var(--violet-text)"><use href="#i-screen-share"/></svg></div>`,
 ].join('\n');
 
+// Painel lateral (ticket 13): .side com dados fixos, mesmos de native/ui/side-panel.slint (SidePanelScreen).
+const vol = (n, v) => `<span class="person-vol">${ic('volume', 'sm')}<input type="range" min="0" max="100" value="${v}" style="--p:${v}%" aria-label="Volume de ${n}"><output>${v}</output></span>`;
+const person = (name, tags, v, mic, more) => `<li class="person"><span class="avatar">${name[0]}</span><span class="who"><b>${name}</b><span>${tags}</span>${v == null ? '' : vol(name, v)}</span>${ic(mic ? 'mic' : 'mic-off', 'sm')}${more ? `<button class="btn ghost icon" type="button">${ic('more')}</button>` : ''}</li>`;
+const xBtn = `<button class="btn ghost icon sm side-x" type="button">${ic('close', 'sm')}</button>`;
+const METRICS = [['Conexão', 'direto', 'direto'], ['Resolução', '1920×1080', '1280×720', 1], ['Captura', '1920×1080 · 60 fps', ''], ['FPS', '60', '58'],
+  ['Bitrate', '6.0 Mbps', '3.9 Mbps', 1], ['Codec', 'VP9', 'VP9'], ['Limitado por', 'nenhum', ''], ['Perda', '', '0.4%'], ['Congelamentos', '', '2', 1], ['Atraso', '', '12 ms rede + 80 ms buffer']];
+const panel = (st) => `<div class="session${st === 'escondido' ? ' side-off' : ''}"><aside class="side glass"${st === 'escondido' ? '' : ' data-cell="side"'} data-tab="${{ pessoas: 'people', conexao: 'metrics' }[st] ?? 'chat'}">
+<section class="panel people"><div class="row"><h3 class="kicker">Na sala</h3><span class="grow"></span><button class="btn ghost small" type="button">${ic('edit-name', 'sm')}Meu apelido</button></div>
+<ul class="people-list">${person('Yago (você)', `<span class="badge role">${ic('owner', 'sm')}dono(a)</span>`, null, true, false)}${person('Ana', '<span class="live-dot">● transmitindo</span>', 100, true, true)}${person('Bruno', `<span>pediu a vez (1º)</span><span class="badge role">${ic('moderator', 'sm')}moderador(a)</span>`, 80, false, true)}${person('Carla', '', 35, false, false)}</ul>
+<p class="small muted">Botão direito: ações.</p></section>
+<section class="panel chat"><div class="row"><h3 class="kicker">Chat</h3><span class="grow"></span>${xBtn}</div>
+<div class="messages"><p class="msg system">Yago criou a sala.</p><p class="msg"><b>Ana</b><time>14:02</time><br>oi gente, já tô vendo</p><p class="msg system">Bruno entrou.</p><p class="msg"><b>Yago (você)</b><time>14:03</time><br>começando em um minuto</p></div>
+<form class="composer"><input type="text" placeholder="Manda uma mensagem"><button class="btn primary icon" type="button">${ic('send')}</button></form></section>
+<section class="panel metrics-panel"><div class="row"><h3 class="kicker">Conexão</h3><span class="grow"></span>${xBtn}</div>
+<div class="metrics"><table><thead><tr><th></th><th>Sai de quem mostra</th><th>Chega aqui</th></tr></thead><tbody>${METRICS.map(([n, a, b, w]) => `<tr><th>${n}</th><td>${a}</td><td${w ? ' class="worse"' : ''}>${b}</td></tr>`).join('')}</tbody></table>
+<p class="small muted">Chega por outra pessoa (retransmissor), que codifica o vídeo de novo.</p></div></section></aside></div>`;
+
 const index = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
 const pages = {
   '/catalogo.html': () => {
     const head = index.slice(0, index.indexOf('</head>'));
     const sprite = index.match(/<svg width="0" height="0"[\s\S]*?<\/svg>/)[0];
     return `${head}<style>body{background:var(--bg)!important;margin:0}</style></head><body>${sprite}${catalog(state)}</body></html>`;
+  },
+  '/painel.html': () => {
+    const head = index.slice(0, index.indexOf('</head>'));
+    const sprite = index.match(/<svg width="0" height="0"[\s\S]*?<\/svg>/)[0];
+    return `${head}<style>body{background:var(--bg)!important;margin:0}</style></head><body>${sprite}${panel(state)}</body></html>`;
   },
 };
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/json' };
@@ -84,6 +106,7 @@ const SCREENS = {
     document.getElementById('ready-net-text').textContent = 'Online';
     document.getElementById('bot-add').hidden = true;
   } } },
+  painel: { url: '/painel.html', states: { chat: () => {}, pessoas: () => {}, conexao: () => {}, escondido: () => {} } },
   catalogo: { url: '/catalogo.html', states: { padrao: () => {}, erro: () => {} } },
 };
 const sc = SCREENS[screen];
@@ -109,7 +132,7 @@ try {
   const cells = await page.evaluate(() => [...document.querySelectorAll('[data-cell]')].map((e) => {
     // Recorte = caixa do primeiro filho (o componente) + 6px de folga para anel e antialias.
     const r = (e.firstElementChild ?? e).getBoundingClientRect();
-    const box = e.dataset.cell === 'icons' ? e.getBoundingClientRect() : r;
+    const box = ['icons', 'side'].includes(e.dataset.cell) ? e.getBoundingClientRect() : r;
     return { name: e.dataset.cell, x: Math.floor(box.x) - 6, y: Math.floor(box.y) - 6, w: Math.ceil(box.width) + 12, h: Math.ceil(box.height) + 12 };
   }));
   await page.screenshot({ path: out });
