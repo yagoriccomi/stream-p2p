@@ -380,7 +380,8 @@ try {
     await Promise.all([...document.fonts].map((f) => (f.status === 'loading' ? f.loaded.catch(() => {}) : 0)));
     return [...new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family))];
   });
-  if (!fams.length) console.warn('AVISO: nenhuma web font carregou (offline?); o diff vai acusar a troca de fonte');
+  // Sem texto visível (ex.: painel/escondido) o Chrome não baixa fonte nenhuma: não é falha de rede.
+  if (!fams.length && await page.evaluate(() => document.body.innerText.trim() !== '')) console.warn('AVISO: nenhuma web font carregou (offline?); o diff vai acusar a troca de fonte');
   const cells = await page.evaluate(() => [...document.querySelectorAll('[data-cell]')].map((e) => {
     // Recorte = caixa do primeiro filho (o componente) + 6px de folga para anel e antialias.
     // Recorte do próprio elemento quando marcado (data-self / data-cell-self), dos ícones e do painel.
