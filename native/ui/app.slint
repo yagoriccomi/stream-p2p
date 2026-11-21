@@ -258,6 +258,8 @@ export component App inherits Window {
                 close => { root.drawer = ""; }
                 voice-volume-changed(v) => { root.voice-level = v / 50; root.voice-changed(); }
                 voice-mute-toggled(m) => { root.voice-changed(); }
+                person-volume-changed(i, v) => { root.volume(root.people[i].id, v / 50); }
+                person-mute-toggled(i, m) => { root.volume(root.people[i].id, m ? 0 : root.people[i].vol); }
                 pick-output => { root.output-index = mod(root.output-index + 1, root.outputs.length); root.voice-changed(); }
                 option-toggled(k, c) => { if k == "ptt" { root.voice-changed(); } }
             }
