@@ -85,7 +85,56 @@ const SCREENS = {
     document.getElementById('bot-add').hidden = true;
   } } },
   catalogo: { url: '/catalogo.html', states: { padrao: () => {}, erro: () => {} } },
+  // Gavetas (ticket 15): página real, só a gaveta aberta sobre o fundo liso, dados fixos como em native/ui/drawers.slint.
+  // Estados `-fim`: a gaveta rolada até o fim (Regras e Permissões, Navegador e Salvar).
+  volume: { url: '/', states: { dono: drawerAudio, 'dono-fim': drawerAudio, participante: drawerAudio, 'participante-fim': drawerAudio, vazio: drawerAudio } },
+  ajustes: { url: '/', states: { padrao: drawerSettings, 'padrao-fim': drawerSettings, app: drawerSettings, 'app-fim': drawerSettings } },
 };
+// Roda no navegador (injetada como global antes do estado).
+function drawerPrep() {
+  const $ = (i) => document.getElementById(i);
+  const s = document.createElement('style');
+  s.textContent = 'body{background:var(--bg)!important} body>:not(dialog){visibility:hidden}';
+  document.head.append(s);
+  const opts = (sel, list) => $(sel).replaceChildren(...list.map((t) => Object.assign(document.createElement('option'), { text: t })));
+  const range = (r, v) => { r.value = v; r.style.setProperty('--p', `${((v - r.min) / (r.max - r.min)) * 100}%`); if (r.nextElementSibling?.tagName === 'OUTPUT') r.nextElementSibling.textContent = v; };
+  // Recortes: cabeçalho e cada seção visível da gaveta.
+  window.__cells = (d) => { if (window.__state.endsWith('-fim')) d.scrollTop = d.scrollHeight; [d.querySelector('.dlg-head'), ...d.querySelectorAll('.section:not([hidden])')].forEach((e, i) => { e.dataset.cell = i ? `secao${i}` : 'cabecalho'; e.setAttribute('data-self', ''); }); };
+  return { $, opts, range };
+}
+function drawerAudio() {
+  const { $, opts, range } = drawerPrep();
+  const state = window.__state.replace('-fim', '');
+  range($('mx-stream'), 50); range($('mx-voice'), 50); range($('mic-gain'), 100);
+  const ic = (n) => `<svg class="i"><use href="#i-${n}"/></svg>`;
+  $('mx-people').innerHTML = state === 'vazio' ? '<p class="small muted">Quando alguém entrar, o volume de cada pessoa aparece aqui.</p>'
+    : [['Ana', 70, false], ['Bruno', 50, true]].map(([n, v, m]) => `<div class="mix-row"><label class="name">${n}</label><input type="range" min="0" max="100" value="${v}" style="--p:${v}%"><output>${v}</output><button class="btn icon${m ? ' off' : ''}" type="button" aria-pressed="${m}">${ic(m ? 'mute' : 'volume')}</button></div>`).join('');
+  opts('dev-in', ['Padrão do sistema']); opts('dev-out', ['Padrão do sistema']);
+  $('rules').hidden = state !== 'dono';
+  $('end-all').hidden = state !== 'dono';
+  const Y = '<td class="yes"><svg class="i sm"><use href="#i-check"/></svg></td>', N = '<td class="no">—</td>';
+  const rows = [['Passar a vez / aprovar pedido', 3], ['Tirar alguém da transmissão', 2], ['Silenciar para todos', 2], ['Remover da sessão', 2], ['Trancar a sessão', 2],
+    ['Bloquear (403)', 1], ['Nomear moderadores', 1], ['Passar a coroa', 1], ['Mudar regras', 1], ['Encerrar para todos', 1]];
+  $('matrix').innerHTML = `<thead><tr><th scope="col">Ação</th>${['Dono', 'Moderador', 'Transmitindo', 'Participante'].map((c) => `<th scope="col">${c}</th>`).join('')}</tr></thead><tbody>`
+    + rows.map(([l, k]) => `<tr><th scope="row" style="font-weight: 400">${l}</th>${[0, 1, 2, 3].map((i) => (i < k ? Y : N)).join('')}</tr>`).join('') + '</tbody>';
+  $('dlg-audio').showModal();
+  document.activeElement?.blur();
+  window.__cells($('dlg-audio'));
+}
+function drawerSettings() {
+  const { $, opts } = drawerPrep();
+  opts('set-codec', ['Automático (normalmente VP8)']); opts('set-priority', ['Balanceado']); opts('set-latency', ['Automático (recomendado)']);
+  $('set-codec-hint').textContent = 'Vale para a próxima transmissão ou retransmissão. H.264 costuma usar a placa de vídeo; AV1 e VP9 dão mais qualidade por Mbps, com mais CPU.';
+  $('set-encoder').textContent = 'Ao transmitir, aqui aparece se o vídeo é codificado na placa de vídeo ou no processador.';
+  $('set-latency-now').textContent = 'Durante uma transmissão, aqui aparece o atraso recomendado para a rede de quem está assistindo.';
+  $('set-upload').value = 20;
+  $('set-support').innerHTML = ['✓ Transmitir a tela (getDisplayMedia)', '✓ Contexto seguro (HTTPS ou localhost)', '✓ Atraso igual para todos (jitterBufferTarget)', '✓ Escolher a saída de áudio', '✓ Escolher o codec'].map((t) => `<li>${t}</li>`).join('');
+  $('set-app').hidden = !window.__state.startsWith('app');
+  $('set-app-version').textContent = 'Você está na versão 0.9.0 do app.';
+  $('dlg-settings').showModal();
+  document.activeElement?.blur();
+  window.__cells($('dlg-settings'));
+}
 const sc = SCREENS[screen];
 if (!sc?.states[state]) { console.error(`tela/estado desconhecido: ${screen} ${state}`); srv.close(); process.exit(2); }
 
@@ -99,7 +148,9 @@ try {
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
   await page.goto(`http://localhost:${srv.address().port}${sc.url}`, { waitUntil: 'networkidle0' });
   await page.addStyleTag({ content: '#conn{display:none!important} *{caret-color:transparent!important}' + (process.env.EXTRA_CSS ?? '') });
+  await page.evaluate(`window.__state = ${JSON.stringify(state)}; ${drawerPrep}`);
   await page.evaluate(sc.states[state]);
+  if (process.env.DUMP) console.log(await page.evaluate(process.env.DUMP));
   const fams = await page.evaluate(async () => {
     await document.fonts.ready;
     await Promise.all([...document.fonts].map((f) => (f.status === 'loading' ? f.loaded.catch(() => {}) : 0)));
@@ -109,9 +160,10 @@ try {
   const cells = await page.evaluate(() => [...document.querySelectorAll('[data-cell]')].map((e) => {
     // Recorte = caixa do primeiro filho (o componente) + 6px de folga para anel e antialias.
     const r = (e.firstElementChild ?? e).getBoundingClientRect();
-    const box = e.dataset.cell === 'icons' ? e.getBoundingClientRect() : r;
-    return { name: e.dataset.cell, x: Math.floor(box.x) - 6, y: Math.floor(box.y) - 6, w: Math.ceil(box.width) + 12, h: Math.ceil(box.height) + 12 };
-  }));
+    const box = e.dataset.cell === 'icons' || e.hasAttribute('data-self') ? e.getBoundingClientRect() : r;
+    const y = Math.max(0, Math.floor(box.y) - 6), y2 = Math.min(innerHeight, Math.ceil(box.bottom) + 6);
+    return { name: e.dataset.cell, x: Math.floor(box.x) - 6, y, w: Math.ceil(box.width) + 12, h: y2 - y };
+  }).filter((c) => c.h >= 40)); // recorte só na parte visível (gaveta rolada)
   await page.screenshot({ path: out });
   if (cells.length) fs.writeFileSync(`${out}.cells.json`, JSON.stringify(cells, null, 1));
   console.log(`${out} ${W}x${H} fontes: ${fams.join(', ') || '(nenhuma)'}${cells.length ? ` recortes: ${cells.length}` : ''}`);

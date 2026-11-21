@@ -8,12 +8,29 @@ use std::rc::Rc;
 
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
+    export { VolumeScreen, SettingsScreen } from "ui/drawers.slint";
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"])];
+pub const SCREENS: &[(&str, &[&str])] = &[
+    ("catalogo", &["padrao", "erro"]),
+    ("volume", &["dono", "dono-fim", "participante", "participante-fim", "vazio"]),
+    ("ajustes", &["padrao", "padrao-fim", "app", "app-fim"]),
+];
+
+/// Runs `$body` with `$ui` bound to the screen component (each screen is its own type).
+macro_rules! with_screen {
+    ($screen:expr, $state:expr, |$ui:ident| $body:block) => {
+        match $screen {
+            "catalogo" => { let $ui = Catalog::new().map_err(|e| e.to_string())?; $ui.set_state($state.into()); $body }
+            "volume" => { let $ui = VolumeScreen::new().map_err(|e| e.to_string())?; $ui.set_state($state.into()); $body }
+            "ajustes" => { let $ui = SettingsScreen::new().map_err(|e| e.to_string())?; $ui.set_state($state.into()); $body }
+            _ => return Err(format!("tela desconhecida: {}", $screen)),
+        }
+    };
+}
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -65,20 +82,14 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let _ = slint::platform::set_platform(Box::new(Headless(window.clone()))); // Err only when already set (tests)
     window.set_size(slint::PhysicalSize::new(W, H));
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
-    ui.show().map_err(|e| e.to_string())?;
     let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
-    window.draw_if_needed(|r| {
-        r.render(&mut buf, W as usize);
+    with_screen!(screen, state, |ui| {
+        ui.show().map_err(|e| e.to_string())?;
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, W as usize);
+        });
+        ui.hide().map_err(|e| e.to_string())?;
     });
-    ui.hide().map_err(|e| e.to_string())?;
     Ok(buf.iter().flat_map(|p| unpremultiply(*p)).collect())
 }
 
@@ -87,30 +98,24 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
 fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     slint::BackendSelector::new().renderer_name("skia-software".into()).select().map_err(|e| e.to_string())?;
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
-    ui.window().set_size(slint::PhysicalSize::new(W, H));
-    let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
-    let (o, weak) = (out.clone(), ui.as_weak());
-    let t = slint::Timer::default();
-    t.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(300), move || {
-        let ui = weak.unwrap();
-        *o.borrow_mut() = ui.window().take_snapshot().map_err(|e| e.to_string()).and_then(|b| {
-            if (b.width(), b.height()) != (W, H) {
-                return Err(format!("snapshot {}x{}, esperado {W}x{H} (escala do monitor?)", b.width(), b.height()));
-            }
-            Ok(b.as_bytes().to_vec())
+    with_screen!(screen, state, |ui| {
+        ui.window().set_size(slint::PhysicalSize::new(W, H));
+        let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
+        let (o, weak) = (out.clone(), ui.as_weak());
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(300), move || {
+            let ui = weak.unwrap();
+            *o.borrow_mut() = ui.window().take_snapshot().map_err(|e| e.to_string()).and_then(|b| {
+                if (b.width(), b.height()) != (W, H) {
+                    return Err(format!("snapshot {}x{}, esperado {W}x{H} (escala do monitor?)", b.width(), b.height()));
+                }
+                Ok(b.as_bytes().to_vec())
+            });
+            let _ = slint::quit_event_loop();
         });
-        let _ = slint::quit_event_loop();
-    });
-    ui.run().map_err(|e| e.to_string())?;
-    out.replace(Err(String::new()))
+        ui.run().map_err(|e| e.to_string())?;
+        out.replace(Err(String::new()))
+    })
 }
 
 fn unpremultiply(p: PremultipliedRgbaColor) -> [u8; 4] {
