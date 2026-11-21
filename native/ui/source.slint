@@ -137,7 +137,7 @@ export component SourceDialog inherits Rectangle {
             Segmented { label: "Qualidade"; items: modes; current <=> root.mode; changed(i) => { root.mode-changed(i); } }
             VerticalLayout {
                 spacing: 8px;
-                Text { text: "Upload (Mbps)"; font-size: 14px; font-weight: 600; color: Tokens.text; }
+                Text { text: "Upload (Mbps)"; font-size: 14px; height: 14px * 1.45; vertical-alignment: center; font-weight: 600; color: Tokens.text; }
                 HorizontalLayout {
                     spacing: 8px;
                     TextField { label: "Upload (Mbps)"; text <=> root.upload; invalid: upload-error != ""; edited(t) => { root.upload-edited(t); } }
@@ -152,7 +152,7 @@ export component SourceDialog inherits Rectangle {
                         Rectangle {
                             border-radius: 6px; border-width: 1px; border-color: Tokens.error;
                             HorizontalLayout { padding-left: 6px; padding-right: 6px; padding-top: 1px; padding-bottom: 1px;
-                                Text { text: upload-error-code; font-family: Tokens.mono; font-weight: 500; font-size: 13px; color: Tokens.error; } }
+                                Text { text: upload-error-code; font-family: Tokens.mono; font-weight: 500; font-size: 13px; height: 13px * 1.45; vertical-alignment: center; color: Tokens.error; } }
                         }
                     }
                     Text { text: upload-error; font-size: 14px; color: Tokens.error; wrap: word-wrap; horizontal-stretch: 1; }
