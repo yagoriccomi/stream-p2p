@@ -1,0 +1,92 @@
+// Palco da sessão (ticket 09b): vídeo em tela cheia sobre --glow, camadas de vidro por cima.
+// Regiões vazias posicionadas como web/styles.css (.session, .stage, .s-head, .side, .s-foot,
+// .overlay, .toasts). Conteúdo e callbacks entram nos tickets 09c/10+ via @children das regiões.
+import { Tokens } from "tokens.slint";
+import { GlassCard } from "components.slint";
+
+// --glow: duas elipses radiais (60% 70% at 12% 8%, .3) e (50% 60% at 96% 100%, .18), sobre #000.
+// ponytail: Slint só tem radial circle centrado; cada elipse é um Rectangle do tamanho dos raios.
+export component Glow inherits Rectangle {
+    background: #000;
+    clip: true;
+    Rectangle {
+        width: parent.width * 1.2;
+        height: parent.height * 1.4;
+        x: parent.width * 0.12 - self.width / 2;
+        y: parent.height * 0.08 - self.height / 2;
+        background: @radial-gradient(circle, #7f00ff4d 0%, #7f00ff00 60%);
+    }
+    Rectangle {
+        width: parent.width * 1.0;
+        height: parent.height * 1.2;
+        x: parent.width * 0.96 - self.width / 2;
+        y: parent.height * 1.0 - self.height / 2;
+        background: @radial-gradient(circle, #7f00ff2e 0%, #7f00ff00 60%);
+    }
+}
+
+export component Stage inherits Rectangle {
+    in property <image> video;          // quadro atual (pool wgpu)
+    in property <image> backdrop;       // quadro desfocado 1/4 (ticket 07, opção c)
+    in property <bool> side-open: true; // .session:not(.side-off)
+    in property <bool> overlay-visible;
+    in property <bool> overlay-dim;     // .overlay.dim
+    property <length> side-w: 320px;
+    property <length> gap: 14px;
+
+    // .stage: glow + vídeo object-fit: contain
+    Glow { width: 100%; height: 100%; }
+    Image { width: 100%; height: 100%; source: root.video; image-fit: contain; }
+
+    // .overlay: centro, padding 96px 24px (+ lateral quando o painel está aberto)
+    if root.overlay-visible: Rectangle {
+        background: root.overlay-dim ? #0a0a0bc7 : transparent; // rgba(10,10,11,.78)
+        VerticalLayout {
+            padding-top: 96px; padding-bottom: 96px; padding-left: 24px;
+            padding-right: root.side-open ? root.side-w + 40px : 24px;
+            alignment: center;
+            spacing: 14px;
+        }
+    }
+
+    // .s-head: top/left/right 14px, z 6; altura natural 56px (8px + botão 40px + 8px)
+    GlassCard {
+        x: root.gap; y: root.gap;
+        width: root.width - 2 * root.gap; height: 56px;
+        backdrop: root.backdrop;
+    }
+
+    // .side: right 14, top 84, bottom 90, 320px, z 5
+    if root.side-open: GlassCard {
+        x: root.width - root.gap - root.side-w; y: 84px;
+        width: root.side-w; height: root.height - 84px - 90px;
+        backdrop: root.backdrop;
+    }
+
+    // .s-foot: centrado, bottom 14px, padding 8px; altura 64px (8 + 48 + 8)
+    GlassCard {
+        width: 360px; height: 64px;
+        x: (root.width - self.width) / 2; y: root.height - root.gap - self.height;
+        backdrop: root.backdrop;
+    }
+
+    // .toasts: right 16, bottom 16, 420px, z 60 (vazia até o ticket 16)
+    VerticalLayout {
+        x: root.width - 16px - self.width; y: root.height - 16px - self.height;
+        width: min(420px, root.width - 32px); height: 0px;
+        spacing: 10px;
+    }
+}
+
+// Tela de teste para --render-screen: estados "vazio" (painel fechado), "regioes" e "overlay".
+export component StageScreen inherits Window {
+    in property <string> state;
+    width: 1280px; height: 800px;
+    background: Tokens.bg;
+    Stage {
+        width: 100%; height: 100%;
+        side-open: root.state != "vazio";
+        overlay-visible: root.state == "overlay";
+        overlay-dim: root.state == "overlay";
+    }
+}

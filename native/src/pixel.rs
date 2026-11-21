@@ -8,12 +8,13 @@ use std::rc::Rc;
 
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
+    export { StageScreen } from "ui/stage.slint";
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"])];
+pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"]), ("palco", &["vazio", "regioes", "overlay"])];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -60,25 +61,45 @@ pub fn main(argv: &[String]) -> i32 {
     }
 }
 
+/// Any test screen; keeps the component alive and exposes its window.
+trait Screen {
+    fn window(&self) -> &slint::Window;
+}
+impl<C: ComponentHandle> Screen for C {
+    fn window(&self) -> &slint::Window {
+        ComponentHandle::window(self)
+    }
+}
+
+fn build(screen: &str, state: &str) -> Result<Box<dyn Screen>, String> {
+    let e = |e: slint::PlatformError| e.to_string();
+    Ok(match screen {
+        "catalogo" => {
+            let c = Catalog::new().map_err(e)?;
+            c.set_state(state.into());
+            Box::new(c)
+        }
+        "palco" => {
+            let c = StageScreen::new().map_err(e)?;
+            c.set_state(state.into());
+            Box::new(c)
+        }
+        _ => return Err(format!("tela desconhecida: {screen}")),
+    })
+}
+
 /// Straight RGBA, W*H*4 bytes.
 pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let _ = slint::platform::set_platform(Box::new(Headless(window.clone()))); // Err only when already set (tests)
     window.set_size(slint::PhysicalSize::new(W, H));
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
-    ui.show().map_err(|e| e.to_string())?;
+    let ui = build(screen, state)?;
+    ui.window().show().map_err(|e| e.to_string())?;
     let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
     window.draw_if_needed(|r| {
         r.render(&mut buf, W as usize);
     });
-    ui.hide().map_err(|e| e.to_string())?;
+    ui.window().hide().map_err(|e| e.to_string())?;
     Ok(buf.iter().flat_map(|p| unpremultiply(*p)).collect())
 }
 
@@ -87,21 +108,14 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
 fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     slint::BackendSelector::new().renderer_name("skia-software".into()).select().map_err(|e| e.to_string())?;
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+    let ui = build(screen, state)?;
     ui.window().set_size(slint::PhysicalSize::new(W, H));
     let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
-    let (o, weak) = (out.clone(), ui.as_weak());
+    let ui: Rc<dyn Screen> = ui.into();
+    let (o, keep) = (out.clone(), ui.clone());
     let t = slint::Timer::default();
     t.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(300), move || {
-        let ui = weak.unwrap();
-        *o.borrow_mut() = ui.window().take_snapshot().map_err(|e| e.to_string()).and_then(|b| {
+        *o.borrow_mut() = keep.window().take_snapshot().map_err(|e| e.to_string()).and_then(|b| {
             if (b.width(), b.height()) != (W, H) {
                 return Err(format!("snapshot {}x{}, esperado {W}x{H} (escala do monitor?)", b.width(), b.height()));
             }
@@ -109,7 +123,8 @@ fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
         });
         let _ = slint::quit_event_loop();
     });
-    ui.run().map_err(|e| e.to_string())?;
+    ui.window().show().map_err(|e| e.to_string())?;
+    slint::run_event_loop().map_err(|e| e.to_string())?;
     out.replace(Err(String::new()))
 }
 
