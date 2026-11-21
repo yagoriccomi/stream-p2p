@@ -171,7 +171,7 @@ export component SourceDialog inherits Rectangle {
                 font-size: 13px; color: Tokens.muted; wrap: word-wrap;
             }
         }
-        Button { kind: "primary"; size: "big"; has-icon: true; icon: Icons.play; text: swap ? "Trocar fonte" : "Começar a transmitir"; clicked => { root.start(); } }
+        Button { kind: "primary"; size: "big"; width: 100%; has-icon: true; icon: Icons.play; text: swap ? "Trocar fonte" : "Começar a transmitir"; clicked => { root.start(); } }
     }
 }
 
