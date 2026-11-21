@@ -66,486 +66,11 @@ impl Render {
 }
 
 slint::slint! {
-    import { Button, ComboBox, LineEdit, ListView, Palette, Slider } from "std-widgets.slint";
-    import { Tokens } from "ui/tokens.slint"; // embeds Inter/Archivo/JetBrains Mono (ticket 08)
-
-    // Slice 6b: one row of the people panel (web .person: name, role, volume only for me, actions).
-    export struct Person { id: string, name: string, you: bool, mic: bool, role: string, live: bool, vol: float,
-        can-mute: bool, can-pass: bool, can-kick: bool, can-ban: bool }
-
-    component PrimaryButton inherits Rectangle {
-        in property <string> text;
-        callback clicked;
-        height: 44px;
-        min-width: 220px;
-        border-radius: 12px;
-        border-width: fs.has-focus ? 2px : 0px;
-        border-color: #cc99ff;
-        background: ta.pressed ? #6a00d6 : ta.has-hover ? #8f1fff : #7f00ff;
-        accessible-role: button;
-        accessible-label: root.text;
-        accessible-action-default => { root.clicked(); }
-        fs := FocusScope {
-            key-pressed(e) => {
-                if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
-                reject
-            }
-        }
-        ta := TouchArea { clicked => { fs.focus(); root.clicked(); } }
-        Text { text: root.text; color: #ffffff; font-size: 15px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-    }
-
-    export struct AudioApp { name: string, uses: string, on: bool }
-
-    // Same look as the web's .switch: label left, 44×26 track, violet when on.
-    component AppSwitch inherits Rectangle {
-        in property <string> name;
-        in property <string> uses;
-        in property <bool> on;
-        callback toggled(bool);
-        height: 40px;
-        border-radius: 12px;
-        border-width: fs.has-focus ? 2px : 0px;
-        border-color: #cc99ff;
-        accessible-role: switch;
-        accessible-label: root.name;
-        accessible-description: root.uses;
-        accessible-checkable: true;
-        accessible-checked: root.on;
-        accessible-action-default => { root.toggled(!root.on); }
-        fs := FocusScope {
-            key-pressed(e) => {
-                if (e.text == " " || e.text == "\n") { root.toggled(!root.on); return accept; }
-                reject
-            }
-        }
-        ta := TouchArea { clicked => { fs.focus(); root.toggled(!root.on); } }
-        HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            spacing: 8px;
-            Text { text: root.name; color: #f2f2f4; vertical-alignment: center; }
-            Text { text: root.uses; color: #a1a1aa; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
-            Rectangle {
-                width: 44px;
-                height: 26px;
-                y: (parent.height - self.height) / 2;
-                border-radius: 13px;
-                background: root.on ? #7f00ff : #52525b;
-                Rectangle {
-                    width: 20px;
-                    height: 20px;
-                    border-radius: 10px;
-                    background: #ffffff;
-                    x: root.on ? 21px : 3px;
-                    animate x { duration: 120ms; }
-                }
-            }
-        }
-    }
-
-    export component App inherits Window {
-        title: "Stream P2P · Transmitir";
-        background: #0a0a0b;
-        default-font-family: Tokens.font;
-        min-width: root.live ? 1440px : 1000px;
-        min-height: 820px;
-        in-out property <string> screen: "home"; // "home" | "entrar" | "sessao"
-        in property <image> video;
-        in property <bool> has-video;
-        // Ticket 17: blurred 1/4 copy of `video` for .glass over the stage (09b consumes it).
-        in property <image> video-blur;
-        in property <[string]> sources;
-        in-out property <int> source-index;
-        in-out property <string> name: "Transmissor";
-        in property <bool> live;
-        in property <bool> starting;
-        in property <string> invite;
-        in property <string> status: "Escolha o que compartilhar e clique em Começar a transmitir.";
-        callback source-changed(int);
-        callback toggle();
-        // Voice (slice 6), same keys as the web: V push-to-talk (held), M mic, D deafen.
-        in-out property <bool> mic-on: true;
-        in-out property <bool> deaf;
-        in-out property <bool> ptt;
-        in-out property <bool> ptt-down;
-        callback voice-changed();
-        in-out property <string> watch-code;
-        callback watch();
-        // Mixer (web dlg-audio): "Voz da sessão" 0..2 (50 on the slider = 100 %, up to 200 % boost),
-        // its mute, and the output device ("Padrão do sistema" first).
-        in-out property <float> voice-level: 1;
-        in-out property <bool> voice-muted;
-        in property <[string]> outputs: ["Padrão do sistema"];
-        in-out property <int> output-index;
-        // Session (slice 6b): people with volume/actions, chat and rename, through the child's stdin.
-        in property <[Person]> people;
-        in property <[string]> chat;
-        in-out property <string> draft;
-        in-out property <string> new-name;
-        // Two-click confirm for Remover/Bloquear, like the web confirm(): first click arms "kick<id>".
-        in-out property <string> armed;
-        // Armed button falls back to normal after 3 s, so a stray later click does not confirm.
-        Timer { interval: 3s; running: root.armed != ""; triggered => { root.armed = ""; } }
-        callback volume(string, float);
-        callback send-chat();
-        callback rename();
-        callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "promote" | "demote" | "transferOwner" | "declineRequest", target id;
-                                      // "requestTurn" | "cancelRequest" | "startStream" | "pause", ""
-        // Turn (slice 15b, room::turn): footer button, presenter's pause, request banner.
-        in property <string> turn-label;
-        in property <string> turn-action;
-        in property <bool> presenting;
-        in property <bool> paused;
-        in property <string> req-text;
-        in property <string> req-id;
-        in property <bool> show-apps;
-        in property <[AudioApp]> apps;
-        callback app-toggled(string, bool);
-        in-out property <int> priority-index: 1;
-        in-out property <int> codec-index;
-        callback codec-changed(int);
-        in property <string> upload-text: "Ainda não medido. Clique em Medir antes de transmitir.";
-        in property <bool> measuring;
-        in property <bool> measured;
-        callback measure();
-        callback priority-changed(int);
-        out property <length> preview-x: preview.absolute-position.x;
-        out property <length> preview-y: preview.absolute-position.y;
-        init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
-        // Keys the focused widget does not take (LineEdit keeps its letters) bubble up to here.
-        keys := FocusScope {
-        key-pressed(e) => {
-            if (e.text == "v" || e.text == "V") { if (!e.repeat && !root.ptt-down) { root.ptt-down = true; root.voice-changed(); } return accept; }
-            if (e.repeat) { return reject; }
-            if (e.text == "m" || e.text == "M") { root.mic-on = !root.mic-on; root.voice-changed(); return accept; }
-            if (e.text == "d" || e.text == "D") { root.deaf = !root.deaf; root.voice-changed(); return accept; }
-            reject
-        }
-        key-released(e) => {
-            if (e.text == "v" || e.text == "V") { root.ptt-down = false; root.voice-changed(); return accept; }
-            reject
-        }
-        // Push-to-talk only while the window has focus: switching away releases V (no stuck mic).
-        focus-lost => { if (root.ptt-down) { root.ptt-down = false; root.voice-changed(); } }
-        // Router (ticket 09a): web flow Home -> Entrar -> Sessão. The session stays instantiated
-        // (visible toggles) so `preview` keeps its position binding for the swapchain.
-        if root.screen == "home": Rectangle {
-            VerticalLayout {
-                alignment: center;
-                spacing: 16px;
-                padding: 40px;
-                Text { text: "STREAM P2P"; font-size: 48px; font-weight: 900; color: #f2f2f4; horizontal-alignment: center; accessible-role: text; }
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 12px;
-                    PrimaryButton { text: "Transmitir"; clicked => { root.screen = "sessao"; } }
-                    PrimaryButton { text: "Assistir"; clicked => { root.screen = "entrar"; } }
-                }
-            }
-        }
-        if root.screen == "entrar": Rectangle {
-            VerticalLayout {
-                alignment: center;
-                spacing: 12px;
-                padding: 40px;
-                Text { text: "Assistir"; font-size: 22px; font-weight: 700; color: #f2f2f4; horizontal-alignment: center; accessible-role: text; }
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 12px;
-                    LineEdit { width: 300px; text <=> root.watch-code; placeholder-text: "abcd-ef ou o link do convite"; accessible-label: "Código da sessão"; accepted => { root.watch(); } }
-                    PrimaryButton { text: "Assistir"; clicked => { root.watch(); } }
-                    Button { text: "Voltar"; clicked => { root.screen = "home"; } }
-                }
-                Text { text: root.status; color: #a1a1aa; horizontal-alignment: center; wrap: word-wrap; accessible-role: text; }
-            }
-        }
-        Rectangle {
-        visible: root.screen == "sessao";
-        VerticalLayout {
-            x: 0;
-            width: root.live ? 1000px : parent.width; // the side panel (6b) takes the rest while live
-            padding: 20px;
-            spacing: 14px;
-            alignment: start;
-            Rectangle {
-                height: 56px;
-                background: #141416;
-                border-radius: 12px;
-                border-width: 1px;
-                border-color: #2a2a30;
-                HorizontalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    alignment: space-between;
-                    Text { text: "STREAM P2P"; font-size: 24px; font-weight: 900; color: #f2f2f4; vertical-alignment: center; }
-                    Text {
-                        text: root.live ? "● AO VIVO" : root.starting ? "Conectando…" : "Fora do ar";
-                        color: root.live ? rgb(46, 229, 157) : #a1a1aa;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-            Text { text: "Transmitir"; font-size: 22px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "O que compartilhar"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
-                ComboBox {
-                    width: 810px;
-                    model: root.sources;
-                    current-index <=> root.source-index;
-                    enabled: !root.starting;
-                    accessible-label: root.live ? "Trocar fonte" : "O que compartilhar";
-                    selected => { root.source-changed(self.current-index); }
-                }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "Seu upload"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
-                PrimaryButton {
-                    text: root.measuring ? "Medindo…" : root.measured ? "Medir de novo" : "Medir";
-                    clicked => { if (!root.measuring) { root.measure(); } }
-                }
-                Text {
-                    width: 578px;
-                    text: root.upload-text;
-                    color: root.measured && !root.measuring ? rgb(46, 229, 157) : #a1a1aa;
-                    wrap: word-wrap; vertical-alignment: center; accessible-role: text;
-                }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "Quando a rede apertar, priorizar"; color: #a1a1aa; vertical-alignment: center; width: 150px; wrap: word-wrap; }
-                ComboBox {
-                    width: 240px;
-                    model: ["Qualidade (nitidez)", "Balanceado", "FPS (fluidez)"];
-                    current-index <=> root.priority-index;
-                    accessible-label: "Quando a rede apertar, priorizar";
-                    accessible-description: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
-                    selected => { root.priority-changed(self.current-index); }
-                }
-                Text {
-                    width: 558px;
-                    text: "Qualidade mantém o texto nítido e baixa o fps; FPS mantém a fluidez e baixa a resolução. Muda na hora, sem reiniciar a transmissão.";
-                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
-                }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "Formato do vídeo"; color: #a1a1aa; vertical-alignment: center; width: 150px; wrap: word-wrap; }
-                ComboBox {
-                    width: 240px;
-                    model: ["H.264", "H.265", "AV1", "VP9", "VP8"];
-                    enabled: !root.live && !root.starting;
-                    current-index <=> root.codec-index;
-                    accessible-label: "Formato do vídeo";
-                    accessible-description: "Vale na próxima transmissão. Se a placa ou quem assiste não aceitar, volta para H.264 e avisa.";
-                    selected => { root.codec-changed(self.current-index); }
-                }
-                Text {
-                    width: 558px;
-                    text: "Vale na próxima transmissão. Se a placa ou quem assiste não aceitar, volta para H.264 e avisa.";
-                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; vertical-alignment: center;
-                }
-            }
-            HorizontalLayout {
-                alignment: start;
-                preview := Rectangle {
-                    width: 960px;
-                    height: 540px;
-                    background: #000000;
-                    border-width: 1px;
-                    border-color: #2a2a30;
-                    Image {
-                        width: 100%;
-                        height: 100%;
-                        source: root.video;
-                        image-fit: contain;
-                        accessible-role: image;
-                        accessible-label: "Prévia do que você vai transmitir";
-                    }
-                    if !root.has-video: Text { text: "Sem prévia ainda"; color: #a1a1aa; }
-                }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "Seu nome"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
-                LineEdit { width: 300px; text <=> root.name; placeholder-text: "Seu nome"; accessible-label: "Seu nome"; enabled: !root.live && !root.starting; }
-                PrimaryButton {
-                    text: root.live || root.starting ? "Parar de transmitir" : "Começar a transmitir";
-                    clicked => { root.toggle(); }
-                }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "Convite"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
-                LineEdit { width: 810px; read-only: true; text: root.invite; placeholder-text: "O link aparece aqui ao começar"; accessible-label: "Convite"; }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "Voz"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
-                PrimaryButton {
-                    min-width: 200px;
-                    text: root.mic-on ? "Microfone ligado (M)" : "Microfone desligado (M)";
-                    clicked => { root.mic-on = !root.mic-on; root.voice-changed(); }
-                }
-                PrimaryButton {
-                    min-width: 200px;
-                    text: root.deaf ? "Voltar a ouvir (D)" : "Parar de ouvir (D)";
-                    clicked => { root.deaf = !root.deaf; root.voice-changed(); }
-                }
-                PrimaryButton {
-                    min-width: 260px;
-                    text: !root.ptt ? "Aperte para falar: desligado" : root.ptt-down ? "Falando (V)" : "Aperte para falar: segure V";
-                    clicked => { root.ptt = !root.ptt; root.voice-changed(); }
-                }
-            Text { text: "Assistir"; font-size: 22px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Text { text: "Código da sessão"; color: #a1a1aa; vertical-alignment: center; width: 150px; }
-                LineEdit { width: 300px; text <=> root.watch-code; placeholder-text: "abcd-ef ou o link do convite"; accessible-label: "Código da sessão"; accepted => { root.watch(); } }
-                PrimaryButton { text: "Assistir"; clicked => { root.watch(); } }
-            }
-            }
-            Text { text: root.status; color: #a1a1aa; wrap: word-wrap; accessible-role: text; }
-            if root.show-apps: VerticalLayout {
-                spacing: 6px;
-                Text { text: "Áudio da tela inteira"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
-                // ponytail: no scroll; a dozen apps fit, a ScrollView when someone has more.
-                for a in root.apps: AppSwitch {
-                    width: 480px;
-                    name: a.name;
-                    uses: a.uses;
-                    on: a.on;
-                    toggled(v) => { root.app-toggled(a.name, v); }
-                }
-                if root.apps.length == 0: Text {
-                    text: "Nenhum app usando som ou microfone agora. Abra um jogo ou player e ele aparece aqui; o que você desligar fica fora da transmissão.";
-                    color: #a1a1aa; font-size: 12px; wrap: word-wrap; accessible-role: text;
-                }
-            }
-        }
-        }
-        // Side panel (web .side): people, then chat. Only while live: the session exists then.
-        if root.live && root.screen == "sessao": Rectangle {
-            x: 1000px;
-            width: parent.width - 1000px;
-            background: #0a0a0b;
-            border-width: 1px;
-            border-color: #2a2a30;
-            VerticalLayout {
-                padding: 16px;
-                spacing: 10px;
-                // web .request: violet-soft with a violet-border edge
-                if root.req-text != "": Rectangle {
-                    background: #22103d;
-                    border-width: 1px;
-                    border-color: #9a3dff;
-                    border-radius: 12px;
-                    HorizontalLayout {
-                        padding: 12px;
-                        spacing: 8px;
-                        Text { text: root.req-text; color: #f2f2f4; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; accessible-role: text; }
-                        PrimaryButton { min-width: 120px; text: "Passar a vez"; clicked => { root.act("passTurn", root.req-id); } }
-                        Button { text: "Agora não"; clicked => { root.act("declineRequest", root.req-id); } }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    if root.turn-label != "": Button { text: root.turn-label; clicked => { root.act(root.turn-action, ""); } }
-                    if root.presenting: Button {
-                        text: root.paused ? "Retomar" : "Pausar";
-                        accessible-label: root.paused ? "Retomar" : "Pausar";
-                        accessible-checkable: true;
-                        accessible-checked: root.paused;
-                        clicked => { root.act("pause", ""); }
-                    }
-                }
-                Text { text: "Mixer"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: "Voz da sessão"; color: #a1a1aa; vertical-alignment: center; width: 110px; }
-                    Slider {
-                        minimum: 0; maximum: 100; value: root.voice-level * 50; // web LISTEN_SCALE: 50 = 100 %
-                        accessible-label: "Volume da voz";
-                        changed(v) => { root.voice-level = v / 50; root.voice-changed(); }
-                    }
-                    Text { text: round(root.voice-level * 50); color: #f2f2f4; vertical-alignment: center; width: 28px; accessible-role: none; }
-                    Button {
-                        text: root.voice-muted ? "Ouvir voz" : "Silenciar voz";
-                        accessible-label: "Silenciar voz";
-                        accessible-checkable: true;
-                        accessible-checked: root.voice-muted;
-                        checkable: true;
-                        checked <=> root.voice-muted;
-                        clicked => { root.voice-changed(); }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: "Saída"; color: #a1a1aa; vertical-alignment: center; width: 110px; }
-                    ComboBox {
-                        model: root.outputs;
-                        current-index <=> root.output-index;
-                        accessible-label: "Saída";
-                        selected => { root.voice-changed(); }
-                    }
-                }
-                Text { text: "Na sessão"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit { text <=> root.new-name; placeholder-text: "Novo apelido"; accessible-label: "Meu apelido"; accepted => { root.rename(); } }
-                    Button { text: "Trocar apelido"; clicked => { root.rename(); } }
-                }
-                ListView {
-                    height: 340px;
-                    for p in root.people: VerticalLayout {
-                        padding: 4px;
-                        spacing: 2px;
-                        Text {
-                            text: p.name + (p.you ? " (você)" : "") + (p.role != "" ? " · " + p.role : "") + (p.live ? " · ao vivo" : "") + (p.mic ? "" : " · mic desligado");
-                            color: #f2f2f4; font-weight: 600; accessible-role: text;
-                        }
-                        if !p.you: Slider {
-                            minimum: 0; maximum: 100; value: p.vol * 50; // web LISTEN_SCALE: 50 = 100 %
-                            accessible-label: "Volume de " + p.name + " só para mim";
-                            changed(v) => { root.volume(p.id, v / 50); }
-                        }
-                        if p.can-pass || p.can-mute || p.can-kick || p.can-ban: HorizontalLayout {
-                            spacing: 6px;
-                            if p.can-pass: Button { text: "Passar a vez"; accessible-label: "Passar a vez para " + p.name; clicked => { root.act("passTurn", p.id); } }
-                            if p.can-mute: Button { text: "Silenciar"; accessible-label: "Silenciar " + p.name + " para todos"; clicked => { root.act("muteForAll", p.id); } }
-                            if p.can-kick: Button { text: root.armed == "kick" + p.id ? "Confirmar remoção" : "Remover"; accessible-label: "Remover " + p.name + " da sessão"; clicked => { if root.armed == "kick" + p.id { root.armed = ""; root.act("kick", p.id); } else { root.armed = "kick" + p.id; } } }
-                            if p.can-ban: Button { text: root.armed == "ban" + p.id ? "Confirmar bloqueio" : "Bloquear"; accessible-label: "Bloquear " + p.name + " nesta sessão"; clicked => { if root.armed == "ban" + p.id { root.armed = ""; root.act("ban", p.id); } else { root.armed = "ban" + p.id; } } }
-                            if p.can-ban && p.role == "": Button { text: "Tornar moderador(a)"; accessible-label: "Tornar " + p.name + " moderador(a)"; clicked => { root.act("promote", p.id); } }
-                            if p.can-ban && p.role == "moderador(a)": Button { text: "Tirar moderação"; accessible-label: "Tirar moderação de " + p.name; clicked => { root.act("demote", p.id); } }
-                            if p.can-ban: Button { text: root.armed == "own" + p.id ? "Confirmar passar a dona" : "Passar a dona"; accessible-label: "Passar a posse da sessão para " + p.name; clicked => { if root.armed == "own" + p.id { root.armed = ""; root.act("transferOwner", p.id); } else { root.armed = "own" + p.id; } } }
-                        }
-                    }
-                }
-                Text { text: "Chat"; font-size: 16px; font-weight: 700; color: #f2f2f4; accessible-role: text; }
-                ListView {
-                    vertical-stretch: 1;
-                    for line in root.chat: Text { text: line; color: #d4d4d8; wrap: word-wrap; accessible-role: text; accessible-label: line; }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit { text <=> root.draft; placeholder-text: "Mensagem"; accessible-label: "Mensagem"; accepted => { root.send-chat(); } }
-                    Button { text: "Enviar"; clicked => { root.send-chat(); } }
-                }
-            }
-        }
-        }
-    }
+    // Ticket 18: o App vem das telas medidas (ui/app.slint); a interface com este arquivo é a mesma.
+    export { App, Person, AudioApp } from "ui/app.slint";
+    export { SidePerson, ChatMsg } from "ui/side-panel.slint";
+    export { SourceItem, AudioApp as SrcApp } from "ui/source.slint";
+    export { PassTarget, MenuItem } from "ui/overlays.slint";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1094,10 +619,18 @@ fn cmd(c: &mut Child, v: serde_json::Value) {
 thread_local! {
     /// Slice 6b: chat log, volumes the user set (id → 0..2), last session snapshot + my id.
     static CHAT: std::rc::Rc<slint::VecModel<slint::SharedString>> = Default::default();
+    // ponytail: the whole formatted line goes in `text`; split name/time when room::chat_line returns parts.
+    static MSGS: std::rc::Rc<slint::VecModel<ChatMsg>> = Default::default();
     static VOLS: std::cell::RefCell<std::collections::HashMap<String, f32>> = Default::default();
     static SESSION: std::cell::RefCell<(serde_json::Value, String)> = Default::default();
     /// Output device ids, in the order of the "Saída" list after "Padrão do sistema".
     static OUTS: std::cell::RefCell<Vec<String>> = Default::default();
+}
+
+fn set_apps(a: &App, rows: Vec<AudioApp>) {
+    let src: Vec<SrcApp> = rows.iter().map(|r| SrcApp { name: r.name.clone(), usage: r.uses.clone(), on: r.on }).collect();
+    a.set_src_apps(std::rc::Rc::new(slint::VecModel::from(src)).into());
+    a.set_apps(std::rc::Rc::new(slint::VecModel::from(rows)).into());
 }
 
 fn render_people(a: &App) {
@@ -1105,7 +638,28 @@ fn render_people(a: &App) {
         let (s, me) = &*s.borrow();
         VOLS.with(|v| crate::room::people(s, me, |id| v.borrow().get(id).copied().unwrap_or(1.0)))
     });
+    // Ticket 18: the same rows feed the side panel, the pass-turn dialog and the context menu.
+    let ini = |n: &str| n.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase();
+    let side: Vec<SidePerson> = rows.iter().map(|p| SidePerson {
+        name: p.name.clone(), initials: ini(&p.name).into(), live: p.live, queue: 0, role: p.role.clone(),
+        volume: (p.vol * 50.0).round() as i32, mic: p.mic, actions: p.can_mute || p.can_pass || p.can_kick || p.can_ban,
+    }).collect();
+    let pass: Vec<&Person> = rows.iter().filter(|p| p.can_pass).collect();
+    a.set_pass_targets(std::rc::Rc::new(slint::VecModel::from(pass.iter().map(|p| PassTarget { name: p.name.clone(), initials: ini(&p.name).into(), asked: false }).collect::<Vec<_>>())).into());
+    a.set_pass_ids(std::rc::Rc::new(slint::VecModel::from(pass.iter().map(|p| p.id.clone()).collect::<Vec<_>>())).into());
+    a.set_side_people(std::rc::Rc::new(slint::VecModel::from(side)).into());
     a.set_people(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+}
+
+/// Context menu of person `i`: only the actions this user may take on them.
+fn open_menu(a: &App, i: i32) {
+    use slint::Model;
+    let Some(p) = a.get_people().row_data(i as usize) else { return };
+    let all = [(p.can_mute, "muteForAll", "Silenciar para todos", false), (p.can_pass, "passTurn", "Passar a vez", false),
+        (p.can_kick, "kick", "Remover da sessão", true), (p.can_ban, "ban", "Bloquear", true)];
+    let on: Vec<_> = all.iter().filter(|x| x.0).collect();
+    a.set_menu_items(std::rc::Rc::new(slint::VecModel::from(on.iter().map(|x| MenuItem { label: x.2.into(), icon: Default::default(), red: x.3 }).collect::<Vec<_>>())).into());
+    a.set_menu_keys(std::rc::Rc::new(slint::VecModel::from(on.iter().map(|x| slint::SharedString::from(x.1)).collect::<Vec<_>>())).into());
 }
 
 /// Redrawn per session snapshot and once a second, so an expired grant drops on its own.
@@ -1133,7 +687,9 @@ fn on_event(a: &App, m: serde_json::Value) {
         }
         "chat" => {
             CHAT.with(|c| {
-                c.push(crate::room::chat_line(&m, crate::room::tz_bias()).into());
+                let line: slint::SharedString = crate::room::chat_line(&m, crate::room::tz_bias()).into();
+                MSGS.with(|g| { g.push(ChatMsg { text: line.clone(), ..Default::default() }); if g.row_count() > 300 { g.remove(0); } });
+                c.push(line);
                 if c.row_count() > 300 {
                     c.remove(0); // web keeps the last 300 too
                 }
@@ -1303,6 +859,8 @@ pub fn run(args: &Args) {
         });
     }
     let names: Vec<slint::SharedString> = list.iter().map(|(_, n)| n.into()).collect();
+    let items: Vec<SourceItem> = names.iter().map(|n| SourceItem { name: n.clone(), ..Default::default() }).collect();
+    app.set_source_items(std::rc::Rc::new(slint::VecModel::from(items)).into());
     app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
     app.set_source_index(first as i32);
     app.set_name(args.name.clone().into());
@@ -1373,7 +931,7 @@ pub fn run(args: &Args) {
                     Ok(apps) => {
                         let _ = weak.upgrade_in_event_loop(move |a| {
                             let rows = app_rows(apps, &load_audio_off());
-                            a.set_apps(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+                            set_apps(&a, rows);
                         });
                     }
                     Err(e) => eprintln!("ui: lista de apps com som falhou: {e}"),
@@ -1400,7 +958,7 @@ pub fn run(args: &Args) {
                     }
                     r
                 }).collect();
-                a.set_apps(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+                set_apps(&a, rows);
             }
         });
     }
@@ -1518,6 +1076,21 @@ pub fn run(args: &Args) {
     }
 
     app.set_chat(CHAT.with(|c| c.clone()).into());
+    app.set_messages(MSGS.with(|c| c.clone()).into());
+    app.on_open_menu({ let w = app.as_weak(); move |i| if let Some(a) = w.upgrade() { open_menu(&a, i) } });
+    app.on_copy_invite({ let w = app.as_weak(); move || if let Some(a) = w.upgrade() {
+        let t = if a.get_invite().is_empty() { a.get_watch_code() } else { a.get_invite() };
+        if let Ok(mut c) = std::process::Command::new("clip").stdin(std::process::Stdio::piped()).spawn() {
+            use std::io::Write;
+            let _ = c.stdin.take().map(|mut i| i.write_all(t.as_bytes()));
+            let _ = c.wait();
+        }
+    } });
+    app.on_fullscreen({ let w = app.as_weak(); move || if let Some(a) = w.upgrade() { a.window().set_fullscreen(!a.window().is_fullscreen()) } });
+    app.on_leave({ let w = app.as_weak(); move || if let Some(a) = w.upgrade() {
+        if a.get_live() { a.invoke_toggle(); }
+        a.set_screen("home".into());
+    } });
     {
         let child = child.clone();
         app.on_volume(move |id, v| {

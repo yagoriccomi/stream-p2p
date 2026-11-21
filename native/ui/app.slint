@@ -1,0 +1,344 @@
+// Ticket 18 (junção): o App monta as telas medidas (09b..17) e expõe a mesma interface que ui.rs
+// já ligava (propriedades e callbacks do formulário antigo), mais os callbacks novos das telas.
+import { Palette } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { HomeScreen, JoinScreen } from "home.slint";
+import { Stage } from "stage.slint";
+import { TopBar, RequestBanner, PresenterPanel, PresenterChip, Dock } from "session-bars.slint";
+import { SidePanel, SidePerson, ChatMsg, MetricRow } from "side-panel.slint";
+import { SourceDialog, SourceItem, AudioApp as SrcApp } from "source.slint";
+import { VolumeDrawer, SettingsDrawer, PersonVolume } from "drawers.slint";
+import { ContextMenu, MenuItem, Backdrop, RenameDialog, PassTurnDialog, PassTarget, ConfirmDialog } from "overlays.slint";
+
+// Slice 6b: one row of the people panel (web .person: name, role, volume only for me, actions).
+export struct Person { id: string, name: string, you: bool, mic: bool, role: string, live: bool, vol: float,
+    can-mute: bool, can-pass: bool, can-kick: bool, can-ban: bool }
+export struct AudioApp { name: string, uses: string, on: bool }
+
+// Ticket 17 sob .glass: cada cartão de vidro do palco recorta a cópia desfocada do vídeo na sua posição.
+component BlurCut inherits Rectangle {
+    in property <image> blur;
+    in property <length> win-w;
+    in property <length> win-h;
+    clip: true;
+    border-radius: Tokens.r-lg;
+    // A cópia cobre a janela inteira; deslocada pela posição do cartão, só a região dele aparece.
+    Image {
+        x: -root.absolute-position.x; y: -root.absolute-position.y;
+        width: root.win-w; height: root.win-h;
+        source: root.blur; image-fit: contain;
+    }
+}
+
+export component App inherits Window {
+    title: "Stream P2P";
+    background: Tokens.bg;
+    default-font-family: Tokens.font;
+    default-font-size: Tokens.font-size;
+    min-width: 1000px;
+    min-height: 700px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    in-out property <string> screen: "home"; // "home" | "entrar" | "sessao"
+    in property <image> video;
+    in property <bool> has-video;
+    // Ticket 17: blurred 1/4 copy of `video`, cut under each .glass of the stage.
+    in property <image> video-blur;
+    in property <[string]> sources;
+    in-out property <int> source-index;
+    in-out property <string> name: "Transmissor";
+    in property <bool> live;
+    in property <bool> starting;
+    in property <string> invite;
+    in property <string> status;
+    callback source-changed(int);
+    callback toggle();
+    // Voice (slice 6), same keys as the web: V push-to-talk (held), M mic, D deafen.
+    in-out property <bool> mic-on: true;
+    in-out property <bool> deaf;
+    in-out property <bool> ptt;
+    in-out property <bool> ptt-down;
+    callback voice-changed();
+    in-out property <string> watch-code;
+    callback watch();
+    // Mixer: "Conversa" 0..2 (50 on the slider = 100 %), its mute, output device ("Padrão do sistema" first).
+    in-out property <float> voice-level: 1;
+    in-out property <bool> voice-muted;
+    in property <[string]> outputs: ["Padrão do sistema"];
+    in-out property <int> output-index;
+    in property <[Person]> people;
+    in property <[string]> chat;
+    in property <[ChatMsg]> messages;
+    in-out property <string> draft;
+    in-out property <string> new-name;
+    callback volume(string, float);
+    callback send-chat();
+    callback rename();
+    callback act(string, string); // "passTurn" | "muteForAll" | "kick" | "ban" | "promote" | "demote" | "transferOwner" | "declineRequest", target id;
+                                  // "requestTurn" | "cancelRequest" | "startStream" | "pause", ""
+    in property <string> turn-label;
+    in property <string> turn-action;
+    in property <bool> presenting;
+    in property <bool> paused;
+    in property <string> req-text;
+    in property <string> req-id;
+    in property <bool> show-apps;
+    in property <[AudioApp]> apps;
+    callback app-toggled(string, bool);
+    in-out property <int> priority-index: 1;
+    in-out property <int> codec-index;
+    callback codec-changed(int);
+    in property <string> upload-text: "Ainda não medido. Clique em Medir antes de transmitir.";
+    in property <bool> measuring;
+    in property <bool> measured;
+    callback measure();
+    callback priority-changed(int);
+    // Ticket 18: actions the new screens add, handled in ui.rs.
+    callback copy-invite();
+    callback fullscreen();
+    callback leave();
+    // Modelos das telas novas, montados em ui.rs a partir dos de cima (Slint não mapeia listas).
+    in property <[SidePerson]> side-people;
+    in property <[SourceItem]> source-items;
+    in property <[SrcApp]> src-apps;
+    in property <[PassTarget]> pass-targets;
+    in property <[string]> pass-ids;
+    in property <[MenuItem]> menu-items;
+    in property <[string]> menu-keys; // ação de cada item: act(...) com o id da pessoa
+    callback open-menu(int); // ui.rs preenche menu-items/menu-keys
+    out property <length> preview-x: preview.absolute-position.x;
+    out property <length> preview-y: preview.absolute-position.y;
+
+    property <string> tab: "chat";   // painel lateral: "chat" | "people" | "metrics" | "" (fechado)
+    property <string> drawer;        // "" | "volume" | "ajustes"
+    property <bool> setup;           // dlg-setup (Transmitir / Trocar fonte)
+    property <bool> chip;            // painel do apresentador recolhido
+    property <bool> code-shown;
+    property <int> menu-for: -1;     // pessoa com o menu de contexto aberto
+    property <string> confirm;       // "kick" | "ban" | "transferOwner" à espera de confirmação
+    property <string> confirm-id;
+    property <bool> renaming;
+    property <bool> passing;
+    property <[string]> codecs: ["H.264", "H.265", "AV1", "VP9", "VP8"];
+    property <[string]> priorities: ["Qualidade", "Balanceado", "FPS"];
+
+    init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == "v" || e.text == "V") { if (!e.repeat && !root.ptt-down) { root.ptt-down = true; root.voice-changed(); } return accept; }
+            if (e.repeat) { return reject; }
+            if (e.text == "m" || e.text == "M") { root.mic-on = !root.mic-on; root.voice-changed(); return accept; }
+            if (e.text == "d" || e.text == "D") { root.deaf = !root.deaf; root.voice-changed(); return accept; }
+            if (root.screen == "sessao" && (e.text == "f" || e.text == "F")) { root.fullscreen(); return accept; }
+            if (root.screen == "sessao" && (e.text == "p" || e.text == "P") && root.presenting) { root.act("pause", ""); return accept; }
+            if (root.screen == "sessao" && (e.text == "t" || e.text == "T") && root.live) { root.toggle(); return accept; }
+            if (root.screen == "sessao" && (e.text == "i" || e.text == "I")) { root.copy-invite(); return accept; }
+            if (root.screen == "sessao" && e.text == ",") { root.drawer = "ajustes"; return accept; }
+            reject
+        }
+        key-released(e) => {
+            if (e.text == "v" || e.text == "V") { root.ptt-down = false; root.voice-changed(); return accept; }
+            reject
+        }
+        // Push-to-talk only while the window has focus: switching away releases V (no stuck mic).
+        focus-lost => { if (root.ptt-down) { root.ptt-down = false; root.voice-changed(); } }
+
+        if root.screen == "home": HomeScreen {
+            width: root.width; height: root.height;
+            create-name <=> root.name;
+            home-code <=> root.watch-code;
+            create(n) => { root.name = n; root.screen = "sessao"; }
+            join(c, v) => { root.watch-code = c; root.mic-on = v == 0; root.screen = "entrar"; }
+        }
+        if root.screen == "entrar": JoinScreen {
+            width: root.width; height: root.height;
+            code <=> root.watch-code;
+            name <=> root.name;
+            join(c, n, v) => { root.watch-code = c; root.name = n; root.mic-on = v == 0; root.voice-changed(); root.watch(); root.screen = "sessao"; }
+            back => { root.screen = "home"; }
+        }
+
+        // Sessão: instanciada sempre (visible), para `preview` manter a posição da swapchain.
+        Rectangle {
+            visible: root.screen == "sessao";
+            Stage {
+                width: 100%; height: 100%;
+                state: root.paused ? "pausado" : root.starting ? "conectando" : root.has-video || root.live ? "tocando" : root.turn-label == "Transmitir agora" ? "sua-vez" : "livre";
+                side-open: root.tab != "";
+                stream-clicked => { root.setup = true; }
+            }
+            // Prévia local (WGC) e vídeo recebido, object-fit contain no palco.
+            Image { width: 100%; height: 100%; source: root.video; image-fit: contain; visible: root.has-video; }
+            preview := Rectangle {
+                x: (parent.width - 960px) / 2; y: (parent.height - 540px) / 2;
+                width: 960px; height: 540px;
+                accessible-role: image;
+                accessible-label: "Prévia do que você vai transmitir";
+            }
+
+            // Vidro do palco: recorte do blur sob .s-head, .side, .presenter e .s-foot.
+            BlurCut { x: head.x; y: head.y; width: head.width; height: head.height; blur: root.video-blur; win-w: root.width; win-h: root.height; visible: root.has-video; }
+            head := TopBar {
+                x: Tokens.edge; y: Tokens.edge; width: parent.width - 2 * Tokens.edge;
+                code: root.watch-code;
+                code-shown: root.code-shown;
+                live: root.live;
+                paused: root.paused;
+                count: root.people.length;
+                tab: root.tab;
+                eye => { root.code-shown = !root.code-shown; }
+                invite => { root.copy-invite(); }
+                tab-clicked(t) => { root.tab = root.tab == t ? "" : t; }
+                settings => { root.drawer = "ajustes"; }
+            }
+            if root.req-text != "": RequestBanner {
+                x: (parent.width - self.width) / 2; y: Tokens.top-panels;
+                text: root.req-text;
+                yes => { root.act("passTurn", root.req-id); }
+                no => { root.act("declineRequest", root.req-id); }
+            }
+            if root.presenting && !root.chip: BlurCut { x: Tokens.edge; y: Tokens.top-panels; width: pp.width; height: pp.height; blur: root.video-blur; win-w: root.width; win-h: root.height; visible: root.has-video; }
+            pp := PresenterPanel {
+                visible: root.presenting && !root.chip;
+                x: Tokens.edge; y: Tokens.top-panels;
+                mode: root.priority-index;
+                modes: root.priorities;
+                paused: root.paused;
+                audio: root.show-apps;
+                minimize => { root.chip = true; }
+                source => { root.setup = true; }
+                mode-changed(i) => { root.priority-index = i; root.priority-changed(i); }
+                pause => { root.act("pause", ""); }
+                stop => { root.toggle(); }
+                pass => { root.passing = true; }
+            }
+            if root.presenting && root.chip: PresenterChip { x: Tokens.edge; y: Tokens.top-panels; expand => { root.chip = false; } }
+
+            if root.tab != "": BlurCut { x: side.x; y: side.y; width: side.width; height: side.height; blur: root.video-blur; win-w: root.width; win-h: root.height; visible: root.has-video; }
+            side := SidePanel {
+                visible: root.tab != "";
+                x: parent.width - Tokens.edge - self.width; y: Tokens.top-panels;
+                height: parent.height - Tokens.top-panels - 90px;
+                tab: root.tab;
+                draft <=> root.draft;
+                people: root.side-people;
+                messages: root.messages;
+                close => { root.tab = ""; }
+                rename => { root.new-name = root.name; root.renaming = true; }
+                send(t) => { root.draft = t; root.send-chat(); }
+                person-menu(i) => { root.open-menu(i); root.menu-for = i; }
+                person-volume(i, v) => { root.volume(root.people[i].id, v / 50); }
+            }
+
+            BlurCut { x: dock.x; y: dock.y; width: dock.width; height: dock.height; blur: root.video-blur; win-w: root.width; win-h: root.height; visible: root.has-video; }
+            dock := Dock {
+                x: (parent.width - self.width) / 2; y: parent.height - Tokens.edge - self.height;
+                mic: root.mic-on;
+                deafened: root.deaf;
+                stream: root.presenting ? "" : root.turn-action == "startStream" ? (root.turn-label == "Transmitir agora" ? "ja" : "mostrar") : root.turn-action == "requestTurn" ? "pedir" : root.turn-action == "cancelRequest" ? "cancelar" : "";
+                mic-clicked => { root.mic-on = !root.mic-on; root.voice-changed(); }
+                deafen-clicked => { root.deaf = !root.deaf; root.voice-changed(); }
+                volume => { root.drawer = "volume"; }
+                stream-clicked => { if root.turn-action == "startStream" { root.setup = true; } else { root.act(root.turn-action, ""); } }
+                fullscreen => { root.fullscreen(); }
+                leave => { root.leave(); }
+            }
+        }
+
+        // Gavetas, menus e diálogos por cima de tudo (dialog::backdrop fecha ao clicar fora).
+        if root.drawer != "": Backdrop {
+            dismissed => { root.drawer = ""; }
+            if root.drawer == "volume": VolumeDrawer {
+                x: parent.width - Tokens.edge - self.width; y: Tokens.edge; height: parent.height - 2 * Tokens.edge;
+                voice-volume: root.voice-level * 50;
+                voice-muted <=> root.voice-muted;
+                push-to-talk <=> root.ptt;
+                out-device: root.outputs[root.output-index];
+                close => { root.drawer = ""; }
+                voice-volume-changed(v) => { root.voice-level = v / 50; root.voice-changed(); }
+                voice-mute-toggled(m) => { root.voice-changed(); }
+                pick-output => { root.output-index = mod(root.output-index + 1, root.outputs.length); root.voice-changed(); }
+                option-toggled(k, c) => { if k == "ptt" { root.voice-changed(); } }
+            }
+            if root.drawer == "ajustes": SettingsDrawer {
+                x: parent.width - Tokens.edge - self.width; y: Tokens.edge; height: parent.height - 2 * Tokens.edge;
+                codec: root.codecs[root.codec-index];
+                priority: root.priorities[root.priority-index];
+                close => { root.drawer = ""; }
+                pick-codec => { if !root.live && !root.starting { root.codec-index = mod(root.codec-index + 1, root.codecs.length); root.codec-changed(root.codec-index); } }
+                pick-priority => { root.priority-index = mod(root.priority-index + 1, 3); root.priority-changed(root.priority-index); }
+                save => { root.drawer = ""; }
+            }
+        }
+        if root.setup: Backdrop {
+            dismissed => { root.setup = false; }
+            SourceDialog {
+                x: (parent.width - self.width) / 2; y: max(16px, (parent.height - self.preferred-height) / 2);
+                swap: root.live;
+                monitor-count: root.sources.length;
+                sources: root.source-items;
+                selected <=> root.source-index;
+                modes: root.priorities;
+                mode <=> root.priority-index;
+                upload: "";
+                measured: root.measured ? root.upload-text : "";
+                quota: root.measured ? "" : root.upload-text;
+                audio: root.show-apps;
+                show-apps: root.show-apps;
+                apps: root.src-apps;
+                source-picked(i) => { root.source-index = i; root.source-changed(i); }
+                mode-changed(i) => { root.priority-changed(i); }
+                measure => { root.measure(); }
+                app-toggled(i, on) => { root.app-toggled(root.apps[i].name, on); }
+                start => { root.setup = false; if !root.live && !root.starting { root.toggle(); } }
+                close => { root.setup = false; }
+            }
+        }
+        if root.menu-for >= 0: Backdrop {
+            dismissed => { root.menu-for = -1; }
+            ContextMenu {
+                x: parent.width - Tokens.edge - 360px - self.width; y: Tokens.top-panels + 46px;
+                head-name: root.people[root.menu-for].name;
+                head-initials: root.side-people[root.menu-for].initials;
+                head-sub: root.people[root.menu-for].role;
+                items: root.menu-items;
+                activated(k) => {
+                    if root.menu-keys[k] == "kick" || root.menu-keys[k] == "ban" || root.menu-keys[k] == "transferOwner" {
+                        root.confirm = root.menu-keys[k]; root.confirm-id = root.people[root.menu-for].id;
+                    } else {
+                        root.act(root.menu-keys[k], root.people[root.menu-for].id);
+                    }
+                    root.menu-for = -1;
+                }
+            }
+        }
+        if root.renaming: Backdrop {
+            dismissed => { root.renaming = false; }
+            RenameDialog {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                name <=> root.new-name;
+                close => { root.renaming = false; }
+                save(n) => { root.new-name = n; root.rename(); root.renaming = false; }
+            }
+        }
+        if root.passing: Backdrop {
+            dismissed => { root.passing = false; }
+            PassTurnDialog {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                people: root.pass-targets;
+                close => { root.passing = false; }
+                pick(i) => { root.act("passTurn", root.pass-ids[i]); root.passing = false; }
+            }
+        }
+        if root.confirm != "": Backdrop {
+            dismissed => { root.confirm = ""; }
+            ConfirmDialog {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                danger: true;
+                text: root.confirm == "kick" ? "Remover da sessão?" : root.confirm == "ban" ? "Bloquear nesta sessão?" : "Passar a posse da sessão?";
+                answered(ok) => { if ok { root.act(root.confirm, root.confirm-id); } root.confirm = ""; }
+            }
+        }
+    }
+}
