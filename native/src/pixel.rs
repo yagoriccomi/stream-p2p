@@ -9,12 +9,54 @@ use std::rc::Rc;
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
     export { SidePanelScreen } from "ui/side-panel.slint";
+    export { SessionBars } from "ui/session-bars.slint";
+    export { SourceScreen } from "ui/source.slint";
+    export { VolumeScreen, SettingsScreen } from "ui/drawers.slint";
+    export { Avisos } from "ui/overlays.slint";
+    import { HomeScreen, JoinScreen } from "ui/home.slint";
+    import { Stage } from "ui/stage.slint";
+    // Telas não herdam Window (o roteador as embute); aqui só as envelopa para renderizar.
+    export component HomeShot inherits Window {
+        width: 1280px; height: 800px;
+        in property <string> net-state <=> s.net-state;
+        in property <string> net-text <=> s.net-text;
+        in property <string> cap-state <=> s.cap-state;
+        in property <string> cap-text <=> s.cap-text;
+        in property <string> create-error <=> s.create-error;
+        s := HomeScreen {}
+    }
+    export component JoinShot inherits Window {
+        width: 1280px; height: 800px;
+        in-out property <string> code <=> s.code;
+        in-out property <bool> code-shown <=> s.code-shown;
+        in-out property <int> voice <=> s.voice;
+        s := JoinScreen {}
+    }
+    export component StageScreen inherits Window {
+        in property <string> state <=> s.state;
+        in property <string> name <=> s.name;
+        width: 1280px; height: 800px;
+        s := Stage { }
+    }
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"]), ("home", &["padrao"]), ("entrar", &["padrao"]), ("sessao", &["padrao", "aovivo"]), ("painel", &["chat", "pessoas", "conexao", "escondido"])];
+pub const SCREENS: &[(&str, &[&str])] = &[
+    ("catalogo", &["padrao", "erro"]),
+    ("home", &["padrao", "dots-ruins", "erro"]),
+    ("entrar", &["padrao", "ouvir-olho"]),
+    ("palco", &["livre", "sua-vez", "vez-de", "conectando", "pausado", "tocando"]),
+    ("sessao", &["padrao", "ao-vivo", "pausado", "vez", "transmitindo", "recolhido", "atalho"]),
+    ("painel", &["chat", "pessoas", "conexao", "escondido"]),
+    ("fonte", &["padrao", "erro", "apps", "swap"]),
+    ("volume", &["dono", "dono-fim", "participante", "participante-fim", "vazio"]),
+    ("ajustes", &["padrao", "padrao-fim", "app", "app-fim"]),
+    ("avisos", &["menus", "toasts", "faixas", "apelido", "passar"]),
+];
+/// App inteiro (roteador do ticket 09) forçado numa tela; fora do pixel-all (não há par web).
+pub const APP_STATES: &[&str] = &["home", "entrar", "sessao", "sessao-aovivo"];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -38,7 +80,8 @@ pub fn main(argv: &[String]) -> i32 {
         eprintln!("uso: native.exe --render-screen <tela> <estado> <saida.png> | --render-screen list");
         return 2;
     };
-    if !SCREENS.iter().any(|(s, st)| s == screen && st.contains(&state.as_str())) {
+    let known = SCREENS.iter().any(|(s, st)| s == screen && st.contains(&state.as_str())) || (screen == "app" && APP_STATES.contains(&state.as_str()));
+    if !known {
         eprintln!("tela/estado desconhecido: {screen} {state} (veja --render-screen list)");
         return 2;
     }
@@ -63,26 +106,62 @@ pub fn main(argv: &[String]) -> i32 {
 
 /// Builds the screen and calls `$f(ui)`: the catalog, or the app router (ticket 09a) forced to it.
 macro_rules! with_ui {
-    ($screen:expr, $state:expr, $f:expr) => {
+    ($screen:expr, $state:expr, $f:expr) => {{
+        let st: &str = $state;
+        let e = |e: slint::PlatformError| e.to_string();
+        macro_rules! shot {
+            ($t:ident) => {{
+                let c = $t::new().map_err(e)?;
+                c.set_state(st.into());
+                $f(c)
+            }};
+        }
         match $screen {
-            "catalogo" => {
-                let c = Catalog::new().map_err(|e| e.to_string())?;
-                c.set_state($state.into());
+            "catalogo" => shot!(Catalog),
+            "painel" => shot!(SidePanelScreen),
+            "sessao" => shot!(SessionBars),
+            "fonte" => shot!(SourceScreen),
+            "volume" => shot!(VolumeScreen),
+            "ajustes" => shot!(SettingsScreen),
+            "avisos" => shot!(Avisos),
+            "palco" => {
+                let c = StageScreen::new().map_err(e)?;
+                c.set_state(st.into());
+                c.set_name("Ana".into());
                 $f(c)
             }
-            "painel" => {
-                let c = SidePanelScreen::new().map_err(|e| e.to_string())?;
-                c.set_state($state.into());
+            "home" => {
+                let c = HomeShot::new().map_err(e)?;
+                match st {
+                    "dots-ruins" => {
+                        c.set_net_state("warn".into());
+                        c.set_net_text("Conectando…".into());
+                        c.set_cap_state("bad".into());
+                        c.set_cap_text("Só assistir".into());
+                    }
+                    "erro" => c.set_create_error("Digite um apelido. Ele aparece para quem entrar.".into()),
+                    _ => {}
+                }
                 $f(c)
             }
-            s => {
-                let a = crate::ui::App::new().map_err(|e| e.to_string())?;
-                a.set_screen(s.into());
-                a.set_live($state == "aovivo");
+            "entrar" => {
+                let c = JoinShot::new().map_err(e)?;
+                if st == "ouvir-olho" {
+                    c.set_code("ABCD-1234".into());
+                    c.set_code_shown(true);
+                    c.set_voice(1);
+                }
+                $f(c)
+            }
+            "app" => {
+                let a = crate::ui::App::new().map_err(e)?;
+                a.set_screen(st.trim_end_matches("-aovivo").into());
+                a.set_live(st.ends_with("-aovivo"));
                 $f(a)
             }
+            s => Err(format!("tela desconhecida: {s}")),
         }
-    };
+    }};
 }
 
 /// Straight RGBA, W*H*4 bytes.
@@ -163,9 +242,9 @@ mod tests {
 
     #[test]
     fn router_screens_differ() {
-        let home = super::render("home", "padrao").unwrap();
-        let entrar = super::render("entrar", "padrao").unwrap();
-        let sessao = super::render("sessao", "padrao").unwrap();
+        let home = super::render("app", "home").unwrap();
+        let entrar = super::render("app", "entrar").unwrap();
+        let sessao = super::render("app", "sessao").unwrap();
         let blank = |p: &[u8]| p.chunks(4).all(|c| c == &p[..4]);
         assert!(!blank(&home) && !blank(&entrar) && !blank(&sessao), "tela vazia");
         assert!(home != entrar, "home==entrar");
