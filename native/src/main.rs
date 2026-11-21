@@ -24,6 +24,7 @@
 //! No presenter flags (the user CLI of cli.rs, or a streamp2p:// link): the slice 9 app (shell.rs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
+mod blur;
 mod capture;
 mod cli;
 mod decode;

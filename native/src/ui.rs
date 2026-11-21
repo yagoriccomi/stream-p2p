@@ -152,6 +152,8 @@ slint::slint! {
         min-height: 820px;
         in property <image> video;
         in property <bool> has-video;
+        // Ticket 17: blurred 1/4 copy of `video` for .glass over the stage (09b consumes it).
+        in property <image> video-blur;
         in property <[string]> sources;
         in-out property <int> source-index;
         in-out property <string> name: "Transmissor";
@@ -845,6 +847,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
                             let _ = app.upgrade_in_event_loop(move |a| {
                                 *sy.cur.lock().unwrap() = (kk, s);
                                 a.set_video(IMAGES.with(|v| v.borrow()[kk].clone()));
+                                a.set_video_blur(BLURS.with(|v| v.borrow()[kk].clone()));
                                 a.set_has_video(true);
                             });
                         }
@@ -888,6 +891,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
 
 thread_local! {
     static IMAGES: std::cell::RefCell<Vec<slint::Image>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BLURS: std::cell::RefCell<Vec<slint::Image>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// wgpu DX12 device handed to Slint, D3D11 on the same adapter, shared pool + fences (proto07).
@@ -937,6 +941,7 @@ fn wgpu_setup(pool: bool) -> (ID3D11Device, ID3D11DeviceContext, Option<Target>)
     };
     let mut texs = vec![];
     let mut images = vec![];
+    let mut wts = vec![];
     for _ in 0..POOL {
         let misc = (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32;
         let t = tex(&d11, PW, PH, DXGI_FORMAT_R8G8B8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, D3D11_USAGE_DEFAULT, 0, misc);
@@ -952,19 +957,27 @@ fn wgpu_setup(pool: bool) -> (ID3D11Device, ID3D11DeviceContext, Option<Target>)
                 &wgpu::TextureDescriptor { label: Some("preview"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] },
                 wgpu::TextureUses::UNINITIALIZED,
             );
+            wts.push(wt.clone());
             images.push(slint::Image::try_from(wt).expect("textura da prévia no Slint"));
         }
         texs.push(t);
     }
     IMAGES.with(|v| *v.borrow_mut() = images);
+    let blur = crate::blur::Blur::new(&device, &queue, &wts, PW, PH);
+    BLURS.with(|v| *v.borrow_mut() = blur.images.clone());
+    let mut blurred = 0;
     let sy = sync.clone();
     let raw = move || unsafe { queue.as_hal::<wgpu::hal::api::Dx12>().unwrap().as_raw().clone() };
     POOL_NOTIFIER.with(|n| {
         *n.borrow_mut() = Some(Box::new(move |state: &slint::RenderingState| match state {
             slint::RenderingState::BeforeRendering => {
-                let (_, ready) = *sy.cur.lock().unwrap();
+                let (k, ready) = *sy.cur.lock().unwrap();
                 if ready > 0 {
                     unsafe { raw().Wait(&sy.f11_in12, ready).unwrap() };
+                    if ready != blurred {
+                        blur.run(k);
+                        blurred = ready;
+                    }
                 }
             }
             slint::RenderingState::AfterRendering => {
