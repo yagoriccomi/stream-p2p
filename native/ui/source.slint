@@ -1,0 +1,212 @@
+// Ticket 14: seletor de fonte (#dlg-setup da web). Autocontido: não depende do roteador (ticket 09).
+// Callbacks declarados aqui; a junção liga no Rust.
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { Button, Icon, Switch, Segmented, TextField, FieldError } from "components.slint";
+
+export struct SourceItem { name: string, thumb: image, has-thumb: bool }
+export struct AudioApp { name: string, usage: string, on: bool }
+
+// .section h3: 800 12px Archivo 90%, .14em, violet-text.
+component SectionTitle inherits Text {
+    font-family: Tokens.title-90;
+    font-weight: 800;
+    font-size: Tokens.kicker-size;
+    letter-spacing: Tokens.kicker-size * 0.14;
+    color: Tokens.violet-text;
+}
+
+// dialog .section: padding 14, raio 16, fundo branco .035, borda glass-line.
+component Section inherits Rectangle {
+    border-radius: 16px;
+    background: #ffffff09;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    VerticalLayout { padding: Tokens.section-pad + 1px; spacing: Tokens.section-gap; @children }
+}
+
+// .src: cartão 2px, thumb 16:9 em raised, nome 13px.
+component SourceCard inherits Rectangle {
+    in property <SourceItem> item;
+    in property <bool> selected;
+    callback clicked;
+    border-radius: Tokens.r;
+    border-width: 2px;
+    border-color: selected ? Tokens.violet-border : Tokens.glass-line;
+    background: selected ? Tokens.violet-soft : #ffffff0a;
+    accessible-role: AccessibleRole.button;
+    accessible-label: item.name;
+    accessible-action-default => { root.clicked(); }
+    TouchArea { clicked => { root.clicked(); } }
+    VerticalLayout {
+        padding: 10px; // 8 + borda 2
+        spacing: 6px;
+        Rectangle {
+            height: self.width * 9 / 16;
+            border-radius: 8px;
+            background: Tokens.raised;
+            clip: true;
+            if item.has-thumb: Image { width: 100%; height: 100%; source: item.thumb; image-fit: cover; }
+            if !item.has-thumb: Icon { source: Icons.screen-share; color: Tokens.muted; }
+        }
+        Text { text: item.name; font-size: 13px; height: 13px * 1.45; color: Tokens.text; overflow: elide; vertical-alignment: center; }
+    }
+}
+
+export component SourceDialog inherits Rectangle {
+    in property <bool> swap; // trocar fonte ao vivo: só a seção Fonte
+    in-out property <int> category; // 0 monitor, 1 janela
+    in property <int> monitor-count;
+    in property <int> window-count;
+    in property <[SourceItem]> sources;
+    in-out property <int> selected;
+    in property <[string]> modes;
+    in-out property <int> mode;
+    in-out property <string> upload;
+    in property <string> measured; // "" esconde
+    in property <string> upload-error; // "" esconde
+    in property <string> upload-error-code;
+    in property <string> quota;
+    in property <bool> quota-warn;
+    in-out property <bool> audio: true;
+    in property <bool> show-apps;
+    in property <[AudioApp]> apps;
+    callback category-changed(int);
+    callback source-picked(int);
+    callback mode-changed(int);
+    callback upload-edited(string);
+    callback measure;
+    callback audio-toggled(bool);
+    callback app-toggled(int, bool);
+    callback start;
+    callback close;
+
+    width: 640px;
+    background: Tokens.glass-strong;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: Tokens.r-lg;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: swap ? "Trocar fonte" : "Transmitir";
+
+    VerticalLayout {
+        padding: Tokens.dlg-pad + 1px;
+        spacing: Tokens.dlg-gap;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: swap ? "TROCAR FONTE" : "TRANSMITIR"; // h2: text-transform uppercase
+                font-family: Tokens.title-70;
+                font-weight: 900;
+                font-size: Tokens.dlg-h2-size;
+                color: Tokens.text;
+                vertical-alignment: center;
+            }
+            Button { kind: "ghost"; icon-only: true; icon: Icons.close; has-icon: true; label: "Fechar"; clicked => { root.close(); } }
+        }
+        Section {
+            SectionTitle { text: "FONTE"; }
+            Segmented {
+                label: "Categoria da fonte";
+                items: ["Monitor (" + monitor-count + ")", "Janela (" + window-count + ")"];
+                current <=> root.category;
+                changed(i) => { root.category-changed(i); }
+            }
+            // .src-grid: auto-fill minmax(160px, 1fr), gap 10.
+            // ponytail: altura fixa por linha, sem rolagem interna (max-height 280 da web); adicionar ScrollView se passar de 2 linhas.
+            // largura interna da seção: tira padding 14 + borda 1 de cada lado.
+            property <length> iw: self.width - 2 * (Tokens.section-pad + 1px);
+            property <int> cols: max(1, floor((iw + 10px) / 170px));
+            property <length> cw: (iw - (cols - 1) * 10px) / cols;
+            Rectangle {
+                height: ceil(sources.length / cols) * (card-h + 10px) - 10px;
+                property <length> card-h: (cw - 20px) * 9 / 16 + 20px + 6px + 13px * 1.45;
+                for s[i] in sources: SourceCard {
+                    x: mod(i, cols) * (cw + 10px);
+                    y: floor(i / cols) * (parent.card-h + 10px);
+                    width: cw;
+                    height: parent.card-h;
+                    item: s;
+                    selected: i == root.selected;
+                    clicked => { root.selected = i; root.source-picked(i); }
+                }
+            }
+        }
+        if !swap: Section {
+            SectionTitle { text: "PRIORIZAR"; }
+            Segmented { label: "Qualidade"; items: modes; current <=> root.mode; changed(i) => { root.mode-changed(i); } }
+            VerticalLayout {
+                spacing: 8px;
+                Text { text: "Upload (Mbps)"; font-size: 14px; font-weight: 600; color: Tokens.text; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    TextField { label: "Upload (Mbps)"; text <=> root.upload; invalid: upload-error != ""; edited(t) => { root.upload-edited(t); } }
+                    Button { text: "Medir"; clicked => { root.measure(); } }
+                }
+                if measured != "": Text { text: measured; font-size: 13px; color: Tokens.live; }
+                if upload-error != "": HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout { padding-top: 1px; alignment: LayoutAlignment.start; Icon { source: Icons.alert; size: "sm"; color: Tokens.error; } }
+                    if upload-error-code != "": VerticalLayout {
+                        alignment: LayoutAlignment.start;
+                        Rectangle {
+                            border-radius: 6px; border-width: 1px; border-color: Tokens.error;
+                            HorizontalLayout { padding-left: 6px; padding-right: 6px; padding-top: 1px; padding-bottom: 1px;
+                                Text { text: upload-error-code; font-family: Tokens.mono; font-weight: 500; font-size: 13px; color: Tokens.error; } }
+                        }
+                    }
+                    Text { text: upload-error; font-size: 14px; color: Tokens.error; wrap: word-wrap; horizontal-stretch: 1; }
+                }
+            }
+            Text { text: quota; font-size: 14px; color: quota-warn ? Tokens.warn : Tokens.muted; wrap: word-wrap; }
+        }
+        if !swap: Section {
+            Switch { text: "Som da tela"; hint: "Dá para ligar e desligar ao vivo."; checked <=> root.audio; toggled(on) => { root.audio-toggled(on); } }
+        }
+        if !swap && show-apps: Section {
+            SectionTitle { text: "ÁUDIO TOTAL"; }
+            for a[i] in apps: Switch { text: a.name; hint: a.usage; checked: a.on; toggled(on) => { root.app-toggled(i, on); } }
+            if apps.length == 0: Text {
+                text: "Nenhum app usando som ou microfone agora. Abra um jogo ou player e ele aparece aqui; o que você desligar fica fora da transmissão.";
+                font-size: 13px; color: Tokens.muted; wrap: word-wrap;
+            }
+        }
+        Button { kind: "primary"; size: "big"; has-icon: true; icon: Icons.play; text: swap ? "Trocar fonte" : "Começar a transmitir"; clicked => { root.start(); } }
+    }
+}
+
+// Tela de teste do --render-screen fonte: diálogo centrado, max-height 100vh-32 (corta como o scroll da web no topo).
+export component SourceScreen inherits Window {
+    in property <string> state;
+    width: 1280px;
+    height: 800px;
+    background: Tokens.bg;
+    Rectangle { background: Tokens.backdrop; }
+    property <length> max-h: self.height - 32px;
+    Rectangle {
+        x: (parent.width - 640px) / 2 - 1px;
+        y: max(16px, (parent.height - min(dlg.preferred-height, max-h)) / 2);
+        width: 642px;
+        height: min(dlg.preferred-height, max-h);
+        clip: true;
+        dlg := SourceDialog {
+            x: 0; y: 0; width: 642px; height: self.preferred-height;
+            swap: state == "swap";
+            monitor-count: 2;
+            window-count: 5;
+            sources: [{ name: "Monitor 1" }, { name: "Monitor 2" }];
+            modes: ["720p30", "1080p60", "1440p60"];
+            mode: 1;
+            upload: state == "erro" ? "5" : "20";
+            measured: state == "erro" ? "" : "Medido: 22 Mbps.";
+            upload-error: state == "erro" ? "O teste de upload falhou. Meça de novo ou digite o valor." : "";
+            upload-error-code: "503";
+            quota: state == "erro"
+                ? "8 Mbps por pessoa. Seu upload envia direto para 1 pessoa; as outras 3 recebem via retransmissão (+30 ms por salto, compensado no buffer)."
+                : "8 Mbps por pessoa. Seu upload envia direto para 2 pessoas; todo mundo recebe direto.";
+            quota-warn: state == "erro";
+            show-apps: true;
+            apps: state == "apps" ? [{ name: "Spotify", usage: "som", on: true }, { name: "Discord", usage: "som · microfone", on: false }] : [];
+        }
+    }
+}
