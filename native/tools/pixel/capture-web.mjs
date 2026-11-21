@@ -78,12 +78,55 @@ const srv = http.createServer((q, r) => {
   r.writeHead(200, { 'content-type': types[path.extname(f)] ?? 'application/octet-stream' }).end(fs.readFileSync(f));
 }).listen(0);
 
+function setupState(k) {
+  const $ = (id) => document.getElementById(id);
+  const ic = (n) => `<svg class="i"><use href="#i-${n}"/></svg>`;
+  const tabs = $('src-tabs').children;
+  tabs[0].querySelector('.count').textContent = '(2)';
+  tabs[1].querySelector('.count').textContent = '(5)';
+  $('src-hint').hidden = true;
+  $('src-grid').hidden = false;
+  $('src-grid').innerHTML = ['Monitor 1', 'Monitor 2'].map((n, i) => `<button type="button" class="src" aria-pressed="${i === 0}"><span class="thumb">${ic('screen-share')}</span><span>${n}</span></button>`).join('');
+  $('q-modes').innerHTML = ['720p30', '1080p60', '1440p60'].map((m) => `<button type="button" aria-pressed="${m === '1080p60'}">${m}</button>`).join('');
+  $('q-upload').value = k === 'erro' ? '5' : '20';
+  if (k === 'erro') {
+    $('q-upload').setAttribute('aria-invalid', 'true');
+    $('q-upload-err').innerHTML = '<span class="chip-code">503</span><span>O teste de upload falhou. Meça de novo ou digite o valor.</span>';
+    $('q-upload-err').hidden = false;
+    $('q-quota').textContent = '8 Mbps por pessoa. Seu upload envia direto para 1 pessoa; as outras 3 recebem via retransmissão (+30 ms por salto, compensado no buffer).';
+    $('q-quota').classList.add('warn');
+  } else {
+    $('q-measured').className = 'hint ok';
+    $('q-measured').innerHTML = '<span>Medido: 22 Mbps.</span>';
+    $('q-measured').hidden = false;
+    $('q-quota').textContent = '8 Mbps por pessoa. Seu upload envia direto para 2 pessoas; todo mundo recebe direto.';
+  }
+  $('apps-section').hidden = false;
+  if (k === 'apps') {
+    $('apps-hint').hidden = true;
+    $('apps-list').innerHTML = [['Spotify', 'som', true], ['Discord', 'som · microfone', false]].map(([n, u, on]) => `<button class="switch" type="button" role="switch" aria-checked="${on}"><span><span>${n}</span><span class="small muted"> ${u}</span></span><span class="track"></span></button>`).join('');
+  } else $('apps-hint').hidden = false;
+  $('setup-h').textContent = k === 'swap' ? 'Trocar fonte' : 'Transmitir';
+  $('q-start').lastChild.textContent = k === 'swap' ? 'Trocar fonte' : 'Começar a transmitir';
+  $('setup-form').classList.toggle('swap', k === 'swap');
+  // ponytail: só o diálogo sobre fundo liso; a tela atrás é do roteador (ticket 09). Com 09 pronto, compor por cima da tela real.
+  for (const el of document.body.children) if (el.tagName !== 'DIALOG' && el.tagName !== 'svg' && el.tagName !== 'SCRIPT') el.style.visibility = 'hidden';
+  document.body.style.background = 'var(--bg)';
+  const d = $('dlg-setup');
+  d.showModal();
+  $('src-grid').dataset.cell = 'src-grid';
+  $('q-modes').dataset.cell = 'modes';
+  document.activeElement?.blur();
+}
+
 const SCREENS = {
   home: { url: '/', states: { padrao: () => {
     document.getElementById('ready-net').className = 'dot ok';
     document.getElementById('ready-net-text').textContent = 'Online';
     document.getElementById('bot-add').hidden = true;
   } } },
+  // Ticket 14: dlg-setup aberto no app (nativeSources), DOM montado igual a renderSetup/renderAudioApps.
+  fonte: { url: '/', states: Object.fromEntries(['padrao', 'erro', 'apps', 'swap'].map((k) => [k, new Function(`(${setupState})(${JSON.stringify(k)})`)])) },
   catalogo: { url: '/catalogo.html', states: { padrao: () => {}, erro: () => {} } },
 };
 const sc = SCREENS[screen];

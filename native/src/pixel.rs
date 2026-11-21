@@ -8,12 +8,13 @@ use std::rc::Rc;
 
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
+    export { SourceScreen } from "ui/source.slint";
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"])];
+pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"]), ("fonte", &["padrao", "erro", "apps", "swap"])];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -71,8 +72,17 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
             c.set_state(state.into());
             c
         }
+        "fonte" => {
+            let c = SourceScreen::new().map_err(|e| e.to_string())?;
+            c.set_state(state.into());
+            return show(c, &window);
+        }
         _ => return Err(format!("tela desconhecida: {screen}")),
     };
+    show(ui, &window)
+}
+
+fn show(ui: impl ComponentHandle, window: &MinimalSoftwareWindow) -> Result<Vec<u8>, String> {
     ui.show().map_err(|e| e.to_string())?;
     let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
     window.draw_if_needed(|r| {
@@ -93,8 +103,17 @@ fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
             c.set_state(state.into());
             c
         }
+        "fonte" => {
+            let c = SourceScreen::new().map_err(|e| e.to_string())?;
+            c.set_state(state.into());
+            return snapshot(c);
+        }
         _ => return Err(format!("tela desconhecida: {screen}")),
     };
+    snapshot(ui)
+}
+
+fn snapshot<C: ComponentHandle + 'static>(ui: C) -> Result<Vec<u8>, String> {
     ui.window().set_size(slint::PhysicalSize::new(W, H));
     let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
     let (o, weak) = (out.clone(), ui.as_weak());
@@ -137,5 +156,11 @@ mod tests {
         assert_eq!(px.len(), (super::W * super::H * 4) as usize);
         assert_eq!(&px[..4], &[0x0a, 0x0a, 0x0b, 0xff]); // Tokens.bg no canto
         assert!(px.chunks(4).any(|p| p[..3] == [0x7f, 0x00, 0xff])); // botão primary pintado
+    }
+
+    #[test]
+    fn source_dialog_renders_all_states() {
+        let px: Vec<_> = ["padrao", "erro", "apps", "swap"].iter().map(|st| super::render("fonte", st).unwrap()).collect();
+        for i in 1..px.len() { assert_ne!(px[0], px[i], "estado {i} igual ao padrão"); }
     }
 }
