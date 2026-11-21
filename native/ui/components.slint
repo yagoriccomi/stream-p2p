@@ -1,0 +1,368 @@
+// Componentes base no visual da web (web/styles.css). Cada um cita a regra CSS que copia.
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+
+// Anel de foco da web (:focus-visible 3px violet-text, offset 3). Só com teclado, como no Chrome.
+component FocusRing inherits Rectangle {
+    in property <bool> show;
+    in property <length> radius;
+    in property <length> w;
+    in property <length> h;
+    x: -Tokens.focus-offset - Tokens.focus-w;
+    y: self.x;
+    width: root.w - 2 * self.x;
+    height: root.h - 2 * self.y;
+    border-radius: root.radius + Tokens.focus-offset + Tokens.focus-w;
+    border-width: root.show ? Tokens.focus-w : 0;
+    border-color: Tokens.violet-text;
+}
+
+// svg.i: 22px (sm 18, xl 48), traço 1.75 em currentColor.
+export component Icon inherits Image {
+    in property <color> color: Tokens.text;
+    in property <string> size: "md"; // "sm" | "md" | "xl"
+    width: size == "sm" ? Tokens.icon-sm : size == "xl" ? Tokens.icon-xl : Tokens.icon;
+    height: self.width;
+    colorize: root.color;
+    accessible-role: none;
+}
+
+// .btn com variantes primary | ghost | danger | stop | app (app-dl) e tamanhos small | big | icon.
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <string> kind: "default";
+    in property <string> size: "md"; // "small" | "md" | "big"
+    in property <bool> icon-only;
+    in property <string> icon-size: icon-only && size != "sm" ? "md" : "sm";
+    in property <bool> pressed-state; // aria-pressed toggle
+    in property <bool> enabled: true;
+    in property <string> label: root.text;
+    callback clicked;
+    property <bool> hover: ta.has-hover && enabled;
+    property <bool> kbd;
+    height: size == "small" ? Tokens.btn-small-h : size == "big" ? Tokens.btn-big-h : icon-only && size == "sm" ? Tokens.btn-icon-sm : Tokens.btn-h;
+    width: icon-only ? self.height : hl.preferred-width;
+    border-radius: size == "big" ? Tokens.r-big : Tokens.r;
+    border-width: 1px;
+    opacity: enabled ? 1 : 0.45;
+    background: kind == "primary" ? (hover ? Tokens.primary-hover : Tokens.violet)
+        : kind == "ghost" ? (hover ? Tokens.glass-fill : transparent)
+        : kind == "danger" ? Tokens.danger-fill
+        : kind == "stop" ? Tokens.error
+        : kind == "app" ? (hover ? @linear-gradient(135deg, #7f00ff73 0%, #b266ff38 100%) : @linear-gradient(135deg, #7f00ff47 0%, #b266ff24 100%))
+        : pressed-state ? Tokens.violet-soft : Tokens.glass-fill;
+    border-color: kind == "primary" || kind == "app" || pressed-state ? Tokens.violet-border
+        : kind == "ghost" ? transparent
+        : kind == "danger" ? Tokens.danger-line
+        : kind == "stop" ? Tokens.error
+        : hover ? Tokens.btn-line-hover : Tokens.btn-line;
+    // ponytail: o renderer software não desenha box-shadow (TODO no Slint 1.18); skia sim.
+    drop-shadow-color: kind == "primary" ? Tokens.shadow-primary : transparent;
+    drop-shadow-offset-y: Tokens.shadow-primary-y;
+    drop-shadow-blur: Tokens.shadow-primary-blur;
+    property <color> fg: kind == "primary" || kind == "stop" || kind == "app" ? #ffffff : kind == "danger" ? Tokens.rec : pressed-state ? Tokens.violet-text : Tokens.text;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    FocusRing { show: fs.has-focus && root.kbd; radius: root.border-radius; w: root.width; h: root.height; }
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-gained(r) => { root.kbd = r == FocusReason.tab-navigation; }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => { root.clicked(); }
+    }
+    hl := HorizontalLayout {
+        padding-left: icon-only ? 0 : size == "small" ? Tokens.btn-small-pad : size == "big" ? Tokens.btn-big-pad : Tokens.btn-pad;
+        padding-right: self.padding-left;
+        spacing: Tokens.gap;
+        alignment: center;
+        if root.has-icon: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                size: root.icon-size;
+                color: root.kind == "app" ? Tokens.violet-hover : root.fg;
+            }
+        }
+        if !root.icon-only: Text {
+            text: root.text;
+            color: root.fg;
+            font-size: size == "small" ? 14px : Tokens.font-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            // Chrome arredonda o topo da linha (line-height 1.45) para baixo; o Slint centra a caixa da fonte. 1px acima.
+            y: -1px;
+            accessible-role: none;
+        }
+    }
+}
+
+// .glass: vidro sobre o glow. O blur de fundo vem pela propriedade `backdrop` (ticket 07).
+export component GlassCard inherits Rectangle {
+    in property <bool> strong; // dialog/.menu/.err: alfa .9, sem blur
+    in property <image> backdrop;
+    background: strong ? Tokens.glass-strong : Tokens.glass;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: Tokens.r-lg;
+    clip: true;
+    Image { width: 100%; height: 100%; source: root.backdrop; image-fit: fill; }
+    @children
+}
+
+// .kicker: Archivo 800 12px stretch 90%, .14em, maiúsculas, violet-text.
+export component Kicker inherits Text {
+    font-family: Tokens.title-90;
+    font-weight: 800;
+    font-size: Tokens.kicker-size;
+    letter-spacing: Tokens.kicker-size * 0.14;
+    color: Tokens.violet-text;
+    accessible-role: AccessibleRole.text;
+}
+
+// .display (.md/.sm): Archivo 900 stretch 70%, line-height .92, -.005em, maiúsculas.
+export component Display inherits Text {
+    in property <string> size: "lg"; // "lg" | "md" | "sm"
+    font-family: Tokens.title-70;
+    font-weight: 900;
+    font-size: size == "md" ? Tokens.display-md : size == "sm" ? Tokens.display-sm : Tokens.display-size;
+    height: self.font-size * 0.92; // line-height .92
+    vertical-alignment: center;
+    letter-spacing: self.font-size * -0.005;
+    color: Tokens.text;
+    accessible-role: AccessibleRole.text;
+}
+
+// .dot (ok | warn | bad | neutro).
+export component Dot inherits Rectangle {
+    in property <string> state;
+    width: Tokens.dot;
+    height: Tokens.dot;
+    border-radius: self.width / 2;
+    background: state == "ok" ? Tokens.live : state == "warn" ? Tokens.warn : state == "bad" ? Tokens.error : Tokens.muted;
+}
+
+// .badge (live | paused | role).
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <string> kind: "live";
+    height: 12px * 1.45 + 8px;
+    width: bl.preferred-width;
+    border-radius: self.height / 2;
+    background: kind == "paused" ? Tokens.paused-fill : kind == "role" ? Tokens.violet-soft : Tokens.rec-soft;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    bl := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        if kind == "live": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Tokens.badge-dot;
+                height: Tokens.badge-dot;
+                border-radius: self.width / 2;
+                background: Tokens.error;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: kind == "role" ? 600 : 700;
+            letter-spacing: kind == "role" ? 0 : 12px * 0.04;
+            color: kind == "paused" ? Tokens.warn : kind == "role" ? Tokens.violet-hover : Tokens.rec;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// .switch: rótulo à esquerda, trilho 44x26, bolinha 20 desloca 18px. role=switch.
+export component Switch inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    property <bool> kbd;
+    height: Tokens.btn-h;
+    accessible-role: switch;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.flip(); }
+    function flip() { root.checked = !root.checked; root.toggled(root.checked); }
+    FocusRing { show: fs.has-focus && root.kbd; radius: 0; w: root.width; h: root.height; }
+    fs := FocusScope {
+        focus-gained(r) => { root.kbd = r == FocusReason.tab-navigation; }
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.flip(); return accept; }
+            reject
+        }
+    }
+    TouchArea { mouse-cursor: pointer; clicked => { root.flip(); } }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: root.text; font-size: 15px; color: Tokens.text; }
+            if root.hint != "": Text { text: root.hint; font-size: Tokens.small; color: Tokens.muted; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Tokens.track-w;
+                height: Tokens.track-h;
+                border-radius: self.height / 2;
+                background: root.checked ? Tokens.violet : Tokens.input;
+                Rectangle {
+                    x: root.checked ? 21px : 3px;
+                    y: 3px;
+                    width: Tokens.knob;
+                    height: Tokens.knob;
+                    border-radius: self.width / 2;
+                    background: #ffffff;
+                    // ponytail: sem prefers-reduced-motion no Slint; ler SPI_GETCLIENTAREAANIMATION quando houver ajuste.
+                    animate x { duration: Tokens.switch-anim; }
+                }
+            }
+        }
+    }
+}
+
+// .seg: grupo com botões de 40px; selecionado = fundo .1, texto, anel violet-border inset.
+export component Segmented inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> current;
+    in property <length> item-h: Tokens.seg-h;
+    in property <string> label;
+    callback changed(int);
+    background: Tokens.field-fill;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: Tokens.r-big;
+    accessible-role: tab-list;
+    accessible-label: root.label;
+    // Slint desenha a borda por dentro: padding = 1px de borda + 3px da web.
+    HorizontalLayout {
+        padding: 4px;
+        spacing: 3px;
+        for it[i] in root.items: Rectangle {
+            height: root.item-h;
+            width: (root.width - 8px - (root.items.length - 1) * 3px) / root.items.length;
+            border-radius: Tokens.r-seg;
+            background: i == root.current ? Tokens.seg-on : transparent;
+            border-width: i == root.current ? 1px : 0;
+            border-color: Tokens.violet-border;
+            accessible-role: tab;
+            accessible-label: it;
+            accessible-checkable: true;
+            accessible-checked: i == root.current;
+            accessible-action-default => { root.current = i; root.changed(i); }
+            TouchArea { mouse-cursor: pointer; clicked => { root.current = i; root.changed(i); } }
+            Text {
+                text: it;
+                font-weight: 600;
+                font-size: root.item-h < 40px ? 13px : Tokens.font-size;
+                color: i == root.current ? Tokens.text : Tokens.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// input[type=text]: 50px, fundo .05, borda .14; aria-invalid = borda 2px error.
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> invalid;
+    in property <bool> mono;
+    in property <bool> secret;
+    in property <string> label;
+    callback accepted(string);
+    callback edited(string);
+    height: Tokens.input-h;
+    border-radius: Tokens.r;
+    background: Tokens.field-fill;
+    border-width: invalid ? 2px : 1px;
+    border-color: invalid ? Tokens.error : Tokens.field-line;
+    FocusRing { show: ti.has-focus; radius: root.border-radius; w: root.width; h: root.height; }
+    TouchArea { mouse-cursor: MouseCursor.text; clicked => { ti.focus(); } }
+    property <length> pad: root.border-width + 14px;
+    if root.text == "" && root.placeholder != "": Text {
+        x: root.pad;
+        letter-spacing: root.mono ? Tokens.font-size * 0.08 : 0;
+        text: root.placeholder;
+        color: Tokens.muted;
+        font-family: root.mono ? Tokens.mono : Tokens.font;
+        font-size: Tokens.font-size;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    ti := TextInput {
+        x: root.pad;
+        width: parent.width - 2 * root.pad;
+        height: parent.height;
+        text <=> root.text;
+        color: Tokens.text;
+        font-family: root.mono ? Tokens.mono : Tokens.font;
+        font-size: Tokens.font-size;
+        letter-spacing: root.mono ? Tokens.font-size * 0.08 : 0;
+        input-type: root.secret ? InputType.password : InputType.text;
+        selection-background-color: Tokens.violet-soft;
+        vertical-alignment: center;
+        single-line: true;
+        accessible-label: root.label;
+        accepted => { root.accepted(self.text); }
+        edited => { root.edited(self.text); }
+    }
+}
+
+// Campo com o botão de olho da web (.btn.icon.eye ao lado do input, aria-pressed = visível).
+export component PasswordField inherits HorizontalLayout {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> invalid;
+    in property <bool> mono: true;
+    in property <string> label;
+    in-out property <bool> shown: true;
+    callback accepted(string);
+    spacing: Tokens.gap;
+    TextField {
+        text <=> root.text;
+        placeholder: root.placeholder;
+        invalid: root.invalid;
+        mono: root.mono;
+        secret: !root.shown;
+        label: root.label;
+        accepted(t) => { root.accepted(t); }
+    }
+    Button {
+        icon-only: true;
+        has-icon: true;
+        icon: root.shown ? Icons.watching : Icons.hide-code;
+        label: root.shown ? "Ocultar código" : "Mostrar código";
+        pressed-state: false;
+        clicked => { root.shown = !root.shown; }
+    }
+}
+
+// .field-error: 14px error, ícone de alerta.
+export component FieldError inherits HorizontalLayout {
+    in property <string> text;
+    spacing: Tokens.gap;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    VerticalLayout { padding-top: 1px; Icon { source: Icons.alert; size: "sm"; color: Tokens.error; } } // align-items: flex-start
+    Text { text: root.text; font-size: 14px; height: 14px * 1.45; color: Tokens.error; wrap: word-wrap; vertical-alignment: center; }
+}

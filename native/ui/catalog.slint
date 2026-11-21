@@ -1,0 +1,71 @@
+// Catálogo dos componentes base, 1280x800. Mesmas posições do CATALOG em native/tools/pixel/capture-web.mjs:
+// cada `data-cell` da web tem aqui o mesmo x/y, e pixel-all compara recorte a recorte (≤5%).
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { Button, GlassCard, Kicker, Display, Dot, Badge, Switch, Segmented, TextField, PasswordField, FieldError, Icon } from "components.slint";
+
+export component Catalog inherits Window {
+    in property <string> state: "padrao"; // "padrao" | "erro" (campo inválido no 1º campo também)
+    width: 1280px;
+    height: 800px;
+    background: Tokens.bg;
+    default-font-family: Tokens.font;
+    default-font-size: Tokens.font-size;
+
+    // Linha 1: botões
+    Button { x: 40px; y: 40px; text: "Entrar"; }
+    Button { x: 150px; y: 40px; text: "Criar sala"; kind: "primary"; }
+    Button { x: 290px; y: 40px; text: "Cancelar"; kind: "ghost"; }
+    Button { x: 410px; y: 40px; text: "Remover"; kind: "danger"; }
+    Button { x: 540px; y: 44px; text: "Copiar"; size: "small"; }
+    Button { x: 650px; y: 36px; text: "Criar sala"; kind: "primary"; size: "big"; }
+    Button { x: 820px; y: 40px; icon-only: true; has-icon: true; icon: Icons.mic; label: "Microfone"; }
+    Button { x: 884px; y: 46px; icon-only: true; has-icon: true; size: "sm"; icon: Icons.close; label: "Fechar"; }
+    Button { x: 950px; y: 36px; text: "App Windows"; kind: "app"; size: "big"; has-icon: true; icon: Icons.download; }
+    Button { x: 1150px; y: 40px; text: "Mic"; pressed-state: true; }
+
+    // Linha 2: vidro, display, kicker
+    GlassCard {
+        x: 40px; y: 130px; width: 320px; height: cl.preferred-height;
+        cl := VerticalLayout {
+            padding: Tokens.card-pad;
+            spacing: Tokens.card-gap;
+            Kicker { text: "CRIAR SALA"; }
+            Text { text: "Não precisa criar conta."; font-size: Tokens.small; height: Tokens.small * 1.45; vertical-alignment: center; color: Tokens.muted; }
+        }
+    }
+    Display { x: 400px; y: 140px; text: "AO VIVO"; size: "md"; }
+    Kicker { x: 800px; y: 150px; text: "ANTES DE COMEÇAR"; }
+
+    // Linha 3: campos
+    TextField { x: 40px; y: 260px; width: 360px; text: "Yago"; invalid: root.state == "erro"; label: "Apelido"; }
+    TextField { x: 440px; y: 260px; width: 360px; text: "ab"; invalid: true; label: "Apelido inválido"; }
+    PasswordField { x: 840px; y: 260px; width: 400px; text: "abcd-12"; label: "Código da sala"; }
+
+    // Linha 4: switch e segmentado
+    Switch { x: 40px; y: 350px; width: 300px; text: "Som da tela"; checked: true; }
+    Switch { x: 380px; y: 350px; width: 300px; text: "Anti-ruído"; checked: false; }
+    Segmented { x: 720px; y: 348px; width: 320px; items: ["Falar", "Só ouvir"]; current: 0; label: "Como entrar na conversa"; }
+
+    // Linha 5: badges, dots, erro de campo
+    Badge { x: 40px; y: 440px; text: "AO VIVO"; kind: "live"; }
+    Badge { x: 160px; y: 440px; text: "PAUSADO"; kind: "paused"; }
+    Badge { x: 280px; y: 440px; text: "Dono"; kind: "role"; }
+    Dot { x: 400px; y: 448px; state: "ok"; }
+    Dot { x: 420px; y: 448px; state: "warn"; }
+    Dot { x: 440px; y: 448px; state: "bad"; }
+    Dot { x: 460px; y: 448px; }
+    FieldError { x: 520px; y: 440px; width: 400px; text: "Escolha um apelido."; }
+
+    // Linha 6: ícones
+    Icon { x: 40px; y: 500px; source: Icons.mic; }
+    Icon { x: 80px; y: 500px; source: Icons.mic-off; }
+    Icon { x: 120px; y: 500px; source: Icons.headphones; }
+    Icon { x: 160px; y: 500px; source: Icons.chat; }
+    Icon { x: 200px; y: 500px; source: Icons.settings; }
+    Icon { x: 240px; y: 500px; source: Icons.copy; }
+    Icon { x: 280px; y: 500px; source: Icons.close; }
+    Icon { x: 320px; y: 500px; source: Icons.alert; color: Tokens.error; }
+    Icon { x: 380px; y: 502px; source: Icons.download; size: "sm"; color: Tokens.violet-hover; }
+    Icon { x: 420px; y: 500px; source: Icons.screen-share; size: "xl"; color: Tokens.violet-text; }
+}

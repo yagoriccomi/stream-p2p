@@ -1,0 +1,148 @@
+// Tokens da web (web/styles.css :root e regras), inventário em .scratch/app-nativo-pixel/01-achados.md §2.
+// Fontes: TTF estáticos gerados por native/tools/pixel/fonts.py. Slint não tem font-stretch, então cada
+// largura do Archivo é uma família: "Archivo 70" (.display, h2 do diálogo), "Archivo 75" (h1-h3, .brand),
+// "Archivo 90" (.kicker).
+import "fonts/inter-400.ttf";
+import "fonts/inter-500.ttf";
+import "fonts/inter-600.ttf";
+import "fonts/inter-700.ttf";
+import "fonts/jetbrains-mono-400.ttf";
+import "fonts/jetbrains-mono-500.ttf";
+import "fonts/archivo-70-900.ttf";
+import "fonts/archivo-75-700.ttf";
+import "fonts/archivo-75-800.ttf";
+import "fonts/archivo-75-900.ttf";
+import "fonts/archivo-90-800.ttf";
+
+export global Tokens {
+    // Cores (:root)
+    out property <color> bg: #0a0a0b;
+    out property <color> surface: #141416;
+    out property <color> raised: #1c1c20;
+    out property <color> border: #2a2a30;
+    out property <color> divider: #23232a;
+    out property <color> input: #52525b;
+    out property <color> text: #f2f2f4;
+    out property <color> muted: #a1a1aa;
+    out property <color> chat: #c9c9d0;
+    out property <color> violet: #7f00ff;
+    out property <color> violet-border: #9a3dff;
+    out property <color> violet-text: #b266ff;
+    out property <color> violet-hover: #cc99ff;
+    out property <color> violet-soft: #22103d;
+    out property <color> live: #2ee59d;
+    out property <color> error: #ff4d4d;
+    out property <color> warn: #ffb020;
+    out property <color> rec: #ff8a8a;
+    out property <color> rec-soft: #3a0d14;
+    out property <color> glass: #16161c9e;        // rgba(22,22,28,.62)
+    out property <color> glass-strong: #14141ae6; // rgba(20,20,26,.9)
+    out property <color> glass-line: #ffffff17;   // rgba(255,255,255,.09)
+    out property <color> glass-fill: #ffffff0f;   // rgba(255,255,255,.06)
+    // Cores de regra (não são variáveis na web, mas se repetem)
+    out property <color> btn-line: #ffffff1a;       // .btn border .1
+    out property <color> btn-line-hover: #ffffff38; // .btn:hover .22
+    out property <color> primary-hover: #8f1fff;
+    out property <color> field-fill: #ffffff0d;     // input/.seg .05
+    out property <color> field-line: #ffffff24;     // input .14
+    out property <color> seg-on: #ffffff1a;         // .seg button[aria-pressed] .1
+    out property <color> danger-fill: #ff4d4d1a;    // .btn.danger .1
+    out property <color> danger-line: #ff4d4d59;    // .35
+    out property <color> paused-fill: #ffb0201f;    // .badge.paused .12
+    out property <color> tag-fill: #ffffff0f;
+    out property <color> dim: #0a0a0bc7;            // .overlay.dim .78
+    out property <color> backdrop: #0000008c;       // dialog::backdrop .55
+    out property <color> backdrop-drawer: #0000004d;// gaveta .3
+
+    // Raios
+    out property <length> r: 12px;
+    out property <length> r-lg: 18px;
+    out property <length> r-big: 14px;   // .btn.big, .seg, select
+    out property <length> r-seg: 10px;   // .seg button, .person, .app-pitch
+    out property <length> r-menu: 16px;  // .menu, dialog .section
+    out property <length> r-mobile: 22px;
+
+    // Sombras (box-shadow; offset-y, blur, cor)
+    out property <length> shadow-primary-y: 8px;
+    out property <length> shadow-primary-blur: 28px;
+    out property <color> shadow-primary: #7f00ff59;  // .btn.primary .35
+    out property <length> shadow-menu-y: 20px;
+    out property <length> shadow-menu-blur: 50px;
+    out property <color> shadow-menu: #00000099;     // .menu .6
+    out property <length> shadow-err-y: 12px;
+    out property <length> shadow-err-blur: 32px;
+    out property <color> shadow-err: #00000080;      // .err .5
+
+    // Fontes
+    out property <string> font: "Inter";
+    out property <string> mono: "JetBrains Mono";
+    out property <string> title-70: "Archivo 70";
+    out property <string> title-75: "Archivo 75";
+    out property <string> title-90: "Archivo 90";
+    out property <length> font-size: 16px;
+    out property <length> display-size: 120px;    // clamp(56px,11vw,120px) a 1280
+    out property <length> display-md: 60px;
+    out property <length> display-sm: 34px;
+    out property <length> h1-size: 56px;
+    out property <length> h2-size: 22px;
+    out property <length> h3-size: 16px;
+    out property <length> dlg-h2-size: 30px;
+    out property <length> kicker-size: 12px;
+    out property <length> brand-size: 20px;
+    out property <length> small: 13px;
+
+    // Tamanhos
+    out property <length> btn-h: 44px;
+    out property <length> btn-big-h: 52px;
+    out property <length> btn-small-h: 36px;
+    out property <length> btn-icon-sm: 32px;
+    out property <length> btn-pad: 16px;
+    out property <length> btn-big-pad: 22px;
+    out property <length> btn-small-pad: 12px;
+    out property <length> input-h: 50px;
+    out property <length> select-h: 44px;
+    out property <length> seg-h: 40px;
+    out property <length> seg-presenter-h: 34px;
+    out property <length> track-w: 44px;
+    out property <length> track-h: 26px;
+    out property <length> knob: 20px;
+    out property <length> icon: 22px;
+    out property <length> icon-sm: 18px;
+    out property <length> icon-xl: 48px;
+    out property <length> avatar: 32px;
+    out property <length> avatar-menu: 40px;
+    out property <length> dot: 9px;
+    out property <length> badge-dot: 8px;
+    out property <length> person-h: 48px;
+    out property <length> menu-w: 260px;
+    out property <length> menu-item-h: 42px;
+    out property <length> slider-track: 6px;
+    out property <length> slider-thumb: 16px;
+    out property <length> slider-h: 22px;
+    out property <length> side-w: 320px;
+    out property <length> presenter-w: 290px;
+    out property <length> toast-w: 420px;
+    out property <length> home-max: 1100px;
+
+    // Espaçamentos
+    out property <length> gap: 8px;
+    out property <length> card-pad: 22px;
+    out property <length> card-gap: 14px;
+    out property <length> dlg-pad: 22px;
+    out property <length> dlg-gap: 18px;
+    out property <length> section-pad: 14px;
+    out property <length> section-gap: 10px;
+    out property <length> edge: 14px;        // s-head/side/presenter/gaveta
+    out property <length> top-panels: 84px;  // presenter, request, side
+    out property <length> home-gap: 28px;
+    out property <length> hero-gap: 32px;
+    out property <length> cards-gap: 16px;
+    out property <length> toast-gap: 10px;
+
+    // Foco (:focus-visible): 3px violet-text, offset 3
+    out property <length> focus-w: 3px;
+    out property <length> focus-offset: 3px;
+
+    // Animação (.switch .15s; prefers-reduced-motion zera)
+    out property <duration> switch-anim: 150ms;
+}
