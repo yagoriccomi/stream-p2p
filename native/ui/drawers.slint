@@ -1,0 +1,488 @@
+// Gavetas à direita (ticket 15): Volume (#dlg-audio) e Ajustes (#dlg-settings) de web/index.html,
+// no CSS de web/styles.css (dialog, .dlg, dialog .section, .mix-row, input[type=range], select, .matrix).
+// Callbacks declarados; a ligação com o resto do app fica para a junção.
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { Button, Icon } from "components.slint";
+
+// p { line-height 1.45 }: o Slint 1.18 não tem line-height, então o texto quebrado chega em linhas.
+// ponytail: quebra feita fora (dados fixos ou Rust); trocar por wrap quando o Slint tiver line-height.
+component Lines inherits VerticalLayout {
+    in property <[string]> lines;
+    in property <length> size: Tokens.small;
+    in property <color> color: Tokens.muted;
+    in property <int> weight: 400;
+    in property <TextHorizontalAlignment> align: left;
+    for l in root.lines: Text {
+        text: l;
+        height: root.size * 1.45;
+        font-size: root.size;
+        font-weight: root.weight;
+        color: root.color;
+        horizontal-alignment: root.align;
+        vertical-alignment: center;
+    }
+}
+
+// dialog .section: caixa .035 com h3 (Archivo 800 12px 90%, .14em, violet-text).
+component Section inherits Rectangle {
+    in property <string> title;
+    background: #ffffff09;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: 16px;
+    VerticalLayout {
+        padding: 15px; // 14px + borda de 1px
+        spacing: 10px;
+        Text {
+            text: root.title;
+            height: 14px;
+            font-family: Tokens.title-90;
+            font-weight: 800;
+            font-size: 12px;
+            letter-spacing: 12px * 0.14;
+            color: Tokens.violet-text;
+            vertical-alignment: center;
+            accessible-role: AccessibleRole.text;
+        }
+        @children
+    }
+}
+
+// input[type=range]: trilho 6px violet-text até o valor, bolinha 16 branca com anel violeta .35.
+component Slider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in-out property <float> value;
+    in property <string> label;
+    callback changed(float);
+    height: 22px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+    property <float> p: (value - minimum) / (maximum - minimum);
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: round(root.value);
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    Rectangle {
+        y: 8px;
+        height: 6px;
+        border-radius: 3px;
+        background: @linear-gradient(90deg, Tokens.violet-text 0%, Tokens.violet-text root.p * 100%, #ffffff1f root.p * 100%, #ffffff1f 100%);
+    }
+    Rectangle {
+        x: root.p * (root.width - 16px) - 4px;
+        y: 1px;
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        background: #7f00ff59;
+        Rectangle { width: 16px; height: 16px; border-radius: 8px; background: #ffffff; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        function set(px: length) {
+            root.value = round(root.minimum + max(0, min(1, (px - 8px) / (root.width - 16px))) * (root.maximum - root.minimum));
+            root.changed(root.value);
+        }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { self.set(self.mouse-x); } }
+        moved => { if (self.pressed) { self.set(self.mouse-x); } }
+    }
+}
+
+// .mix-row: nome 110px, range, output 4ch mono 12px, botão de silenciar 36px transparente.
+component MixRow inherits HorizontalLayout {
+    in property <string> name;
+    in property <float> maximum: 100;
+    in-out property <float> value;
+    in property <bool> has-mute: true;
+    in-out property <bool> muted;
+    callback changed(float);
+    callback mute-toggled(bool);
+    spacing: 12px;
+    height: 44px;
+    Text { text: root.name; width: 110px; font-size: Tokens.font-size; color: Tokens.text; vertical-alignment: center; overflow: elide; }
+    VerticalLayout { alignment: center; Slider { maximum: root.maximum; value <=> root.value; label: root.name; changed(v) => { root.changed(v); } } }
+    Text {
+        text: round(root.value);
+        width: 29px;
+        font-family: Tokens.mono;
+        font-size: 12px;
+        color: Tokens.muted;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+       
+    }
+    if root.has-mute: VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 36px;
+            height: 36px;
+            border-radius: Tokens.r;
+            background: root.muted ? Tokens.glass-fill : transparent;
+            accessible-role: button;
+            accessible-label: "Silenciar " + root.name;
+            accessible-checked: root.muted;
+            accessible-action-default => { root.muted = !root.muted; root.mute-toggled(root.muted); }
+            TouchArea { mouse-cursor: pointer; clicked => { root.muted = !root.muted; root.mute-toggled(root.muted); } }
+            Icon { source: root.muted ? Icons.mute : Icons.volume; color: root.muted ? Tokens.text : Tokens.muted; }
+        }
+    }
+}
+
+// .field com select: rótulo 14px 600, 8px, caixa 44px raio 14 com a seta violeta à direita.
+component SelectField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <length> box-h: 44px;
+    callback clicked;
+    spacing: 8px;
+    Text { text: root.label; height: 20.3px; font-size: 14px; font-weight: 600; color: Tokens.text; vertical-alignment: center; }
+    Rectangle {
+        height: root.box-h;
+        border-radius: 14px;
+        background: Tokens.field-fill;
+        border-width: 1px;
+        border-color: Tokens.field-line;
+        accessible-role: combobox;
+        accessible-label: root.label;
+        accessible-value: root.value;
+        TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+        Text { x: 15px; text: root.value; font-size: Tokens.font-size; color: Tokens.text; vertical-alignment: center; height: parent.height; }
+        Path {
+            x: parent.width - 14px - 12px;
+            y: (parent.height - 8px) / 2;
+            width: 12px;
+            height: 8px;
+            viewbox-width: 12;
+            viewbox-height: 8;
+            commands: "M1 1l5 5 5-5";
+            stroke: Tokens.violet-text;
+            stroke-width: 2px;
+            stroke-line-cap: round;
+        }
+    }
+}
+
+// .switch com rótulo rico (ícone antes, dica pequena na mesma linha).
+component SwitchRow inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> lock;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    height: 44px;
+    accessible-role: switch;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { if (root.enabled) { root.checked = !root.checked; root.toggled(root.checked); } }
+    TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.checked = !root.checked; root.toggled(root.checked); } }
+    HorizontalLayout {
+        spacing: 0;
+        if root.lock: VerticalLayout { alignment: center; padding-top: 2px; Icon { source: Icons.lock; size: "sm"; } }
+        Text { text: (root.lock ? " " : "") + root.text + (root.hint != "" ? " " : ""); font-size: 15px; color: Tokens.text; vertical-alignment: center; }
+        Text { text: root.hint; font-size: Tokens.small; color: Tokens.muted; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Tokens.track-w;
+                height: Tokens.track-h;
+                border-radius: self.height / 2;
+                background: root.checked ? Tokens.violet : Tokens.input;
+                Rectangle {
+                    x: root.checked ? 21px : 3px;
+                    y: 3px;
+                    width: Tokens.knob;
+                    height: Tokens.knob;
+                    border-radius: self.width / 2;
+                    background: #ffffff;
+                    animate x { duration: Tokens.switch-anim; }
+                }
+            }
+        }
+    }
+}
+
+// #dlg-settings / #dlg-audio: 420px de largura, altura cheia com 14px de margem, rolagem interna.
+component Drawer inherits Rectangle {
+    in property <string> title;
+    in property <length> scroll; // pixel: rolagem forçada (scrollTop da web)
+    callback close;
+    width: 420px;
+    background: Tokens.glass-strong;
+    border-width: 1px;
+    border-color: Tokens.glass-line;
+    border-radius: Tokens.r-lg;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    fl := Flickable {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        viewport-height: lay.preferred-height;
+        viewport-y: -root.scroll;
+        lay := VerticalLayout {
+            padding: 22px;
+            spacing: 18px;
+            HorizontalLayout {
+                height: 44px;
+                Text {
+                    text: root.title;
+                    font-family: Tokens.title-70;
+                    font-weight: 900;
+                    font-size: 30px;
+                    color: Tokens.text;
+                    vertical-alignment: center;
+                    accessible-role: AccessibleRole.text;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button { kind: "ghost"; icon-only: true; has-icon: true; icon: Icons.close; label: "Fechar"; clicked => { root.close(); } }
+            }
+            @children
+        }
+    }
+}
+
+export struct PersonVolume { name: string, value: float, muted: bool }
+export struct MatrixRow { label: [string], allow: [bool] }
+
+// .matrix: 13px, células 8px 6px com linha embaixo; colunas na largura que o Chrome dá à tabela (406px, rola).
+component Matrix inherits Rectangle {
+    in property <[MatrixRow]> rows;
+    property <[length]> cols: [94px, 45px, 82px, 96px, 89px];
+    property <[string]> heads: ["Ação", "Dono", "Moderador", "Transmitindo", "Participante"];
+    height: ml.preferred-height;
+    clip: true;
+    accessible-role: table;
+    ml := VerticalLayout {
+        width: 406px;
+        alignment: start;
+        Rectangle {
+            height: 35.3px;
+            HorizontalLayout {
+                padding-left: 6px;
+                for h[i] in root.heads: Text {
+                    width: root.cols[i];
+                    text: h;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Tokens.text;
+                    horizontal-alignment: i == 0 ? left : center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.glass-line; }
+        }
+        for r in root.rows: Rectangle {
+            height: r.label.length * 18.85px + 17px;
+            HorizontalLayout {
+                padding-left: 6px;
+                Lines { width: root.cols[0] - 12px; lines: r.label; color: Tokens.text; alignment: center; }
+                Rectangle { width: 6px; }
+                for a[i] in r.allow: Rectangle {
+                    width: root.cols[i + 1];
+                    if a: Icon { source: Icons.check; size: "sm"; color: Tokens.live; }
+                    if !a: Text { text: "—"; font-size: 13px; color: Tokens.muted; }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.glass-line; }
+        }
+    }
+}
+
+export component VolumeDrawer inherits Drawer {
+    in property <bool> owner;
+    in-out property <float> stream-volume: 50;
+    in-out property <bool> stream-muted;
+    in-out property <float> voice-volume: 50;
+    in-out property <bool> voice-muted;
+    in property <[PersonVolume]> people;
+    in property <string> mic-device: "Padrão do sistema";
+    in property <string> out-device: "Padrão do sistema";
+    in-out property <float> mic-gain: 100;
+    in-out property <bool> noise-suppression: true;
+    in-out property <bool> echo-cancel: true;
+    in-out property <bool> push-to-talk;
+    in-out property <bool> rule-locked;
+    in-out property <bool> rule-auto-approve;
+    in-out property <bool> rule-presenter-can-pass: true;
+    in property <string> locked-hint;
+    in property <[MatrixRow]> matrix;
+    callback stream-volume-changed(float);
+    callback stream-mute-toggled(bool);
+    callback voice-volume-changed(float);
+    callback voice-mute-toggled(bool);
+    callback person-volume-changed(int, float);
+    callback person-mute-toggled(int, bool);
+    callback pick-mic;
+    callback pick-output;
+    callback mic-gain-changed(float);
+    callback option-toggled(string, bool); // "ns" | "ec" | "ptt"
+    callback rule-toggled(string, bool); // "locked" | "autoApprove" | "presenterCanPass"
+    callback end-all;
+    title: "VOLUME";
+    Section {
+        title: "GERAL";
+        MixRow { name: "Tela"; maximum: 400; value <=> root.stream-volume; muted <=> root.stream-muted; changed(v) => { root.stream-volume-changed(v); } mute-toggled(m) => { root.stream-mute-toggled(m); } }
+        MixRow { name: "Conversa"; value <=> root.voice-volume; muted <=> root.voice-muted; changed(v) => { root.voice-volume-changed(v); } mute-toggled(m) => { root.voice-mute-toggled(m); } }
+    }
+    Section {
+        title: "VOLUME POR PESSOA";
+        if root.people.length > 0: VerticalLayout { for p[i] in root.people: MixRow { name: p.name; value: p.value; muted: p.muted; changed(v) => { root.person-volume-changed(i, v); } mute-toggled(m) => { root.person-mute-toggled(i, m); } } }
+        if root.people.length == 0: Lines { lines: ["Quando alguém entrar, o volume de cada pessoa", "aparece aqui."]; }
+    }
+    Section {
+        title: "MICROFONE E FONE";
+        SelectField { label: "Microfone"; value: root.mic-device; clicked => { root.pick-mic(); } }
+        SelectField { label: "Saída"; value: root.out-device; clicked => { root.pick-output(); } }
+        MixRow { name: "Ganho do mic"; maximum: 200; has-mute: false; value <=> root.mic-gain; changed(v) => { root.mic-gain-changed(v); } }
+        SwitchRow { text: "Anti-ruído"; checked <=> root.noise-suppression; toggled(c) => { root.option-toggled("ns", c); } }
+        SwitchRow { text: "Anti-eco"; checked <=> root.echo-cancel; toggled(c) => { root.option-toggled("ec", c); } }
+        SwitchRow { text: "Apertar para falar"; hint: "(segure V)"; checked <=> root.push-to-talk; toggled(c) => { root.option-toggled("ptt", c); } }
+    }
+    if root.owner: Section {
+        title: "REGRAS DA SALA";
+        SwitchRow { lock: true; text: "Trancar a sala"; hint: root.locked-hint; checked <=> root.rule-locked; toggled(c) => { root.rule-toggled("locked", c); } }
+        SwitchRow { text: "Livre pra todos"; checked <=> root.rule-auto-approve; toggled(c) => { root.rule-toggled("autoApprove", c); } }
+        SwitchRow { text: "Passar vez"; checked <=> root.rule-presenter-can-pass; toggled(c) => { root.rule-toggled("presenterCanPass", c); } }
+        Button { kind: "danger"; text: "Encerrar sala"; clicked => { root.end-all(); } }
+    }
+    Section {
+        title: "PERMISSÕES";
+        Matrix { rows: root.matrix; }
+    }
+}
+
+export component SettingsDrawer inherits Drawer {
+    in property <string> codec: "Automático (normalmente VP8)";
+    in property <string> priority: "Balanceado";
+    in property <string> latency: "Automático (recomendado)";
+    in-out property <string> upload: "20";
+    in property <[string]> encoder-lines: ["Ao transmitir, aqui aparece se o vídeo é codificado na", "placa de vídeo ou no processador."];
+    in property <[string]> latency-now-lines: ["Durante uma transmissão, aqui aparece o atraso", "recomendado para a rede de quem está assistindo."];
+    in property <bool> show-app; // seção Atualizar: só no app
+    in property <string> app-version;
+    in property <[string]> app-status-lines;
+    in property <[string]> support: [
+        "✓ Transmitir a tela (getDisplayMedia)", "✓ Contexto seguro (HTTPS ou localhost)",
+        "✓ Atraso igual para todos (jitterBufferTarget)", "✓ Escolher a saída de áudio", "✓ Escolher o codec"];
+    callback pick-codec;
+    callback pick-priority;
+    callback pick-latency;
+    callback app-check;
+    callback save;
+    title: "AJUSTES";
+    Section {
+        title: "IMAGEM";
+        SelectField { label: "Codec preferido"; value: root.codec; clicked => { root.pick-codec(); } }
+        Lines { lines: ["Vale para a próxima transmissão ou retransmissão.", "H.264 costuma usar a placa de vídeo; AV1 e VP9 dão", "mais qualidade por Mbps, com mais CPU."]; }
+        SelectField { label: "Priorizar"; value: root.priority; clicked => { root.pick-priority(); } }
+        Lines { lines: ["Qualidade mantém o texto nítido e baixa o fps; FPS", "mantém a fluidez e baixa a resolução. Muda na hora,", "sem reiniciar a transmissão."]; }
+        Lines { lines: root.encoder-lines; }
+    }
+    Section {
+        title: "ATRASO";
+        SelectField { label: "Atraso"; value: root.latency; clicked => { root.pick-latency(); } }
+        Lines { lines: ["Quanto tempo o vídeo leva para aparecer em todo", "mundo, ao mesmo tempo. Menos atraso deixa a", "conversa mais natural; com pouco atraso, uma rede", "instável faz a imagem engasgar. No automático, cada", "pessoa mede a própria rede e o app usa o menor", "atraso que não engasga para ninguém. Vale quando", "você transmite."]; }
+        Lines { lines: root.latency-now-lines; }
+    }
+    Section {
+        title: "SUA INTERNET";
+        VerticalLayout {
+            spacing: 8px;
+            Text { text: "Upload (Mbps)"; height: 20.3px; font-size: 14px; font-weight: 600; color: Tokens.text; vertical-alignment: center; }
+            Rectangle {
+                height: 50px;
+                border-radius: Tokens.r;
+                background: Tokens.field-fill;
+                border-width: 1px;
+                border-color: Tokens.field-line;
+                TextInput {
+                    x: 15px;
+                    width: parent.width - 30px;
+                    text <=> root.upload;
+                    input-type: number;
+                    single-line: true;
+                    font-size: Tokens.font-size;
+                    color: Tokens.text;
+                    vertical-alignment: center;
+                    accessible-label: "Upload (Mbps)";
+                }
+            }
+        }
+        Lines { lines: ["É o \"upload\" do teste de velocidade. Decide quantas", "pessoas recebem o vídeo direto de você: cada uma", "leva uns 8 Mbps em 1080p60. Quem não cabe recebe", "de outra pessoa, que repassa. Dá para medir na hora", "de transmitir, no botão Medir."]; }
+    }
+    if root.show-app: Section {
+        title: "ATUALIZAR";
+        Lines { lines: [root.app-version]; }
+        HorizontalLayout { alignment: start; Button { text: "Buscar"; clicked => { root.app-check(); } } }
+        Lines { lines: root.app-status-lines; }
+    }
+    Section {
+        title: "NAVEGADOR";
+        VerticalLayout {
+            for s in root.support: HorizontalLayout {
+                height: 13px * 1.45;
+                Rectangle {
+                    width: 18px;
+                    Rectangle { x: 6.5px; width: 4.5px; height: 4.5px; border-radius: 2.25px; background: Tokens.muted; }
+                }
+                Text { text: s; font-size: Tokens.small; color: Tokens.muted; vertical-alignment: center; }
+            }
+        }
+    }
+    Button { kind: "primary"; text: "Salvar"; clicked => { root.save(); } }
+}
+
+// Telas do --render-screen: a gaveta aberta sobre o fundo com o ::backdrop .3 da web.
+export component VolumeScreen inherits Window {
+    in property <string> state: "dono"; // dono | participante | vazio, com sufixo -fim = rolada
+    width: 1280px;
+    height: 800px;
+    background: #070708;
+    default-font-family: Tokens.font;
+    default-font-size: Tokens.font-size;
+    VolumeDrawer {
+        x: root.width - 14px - 420px;
+        y: 14px;
+        height: root.height - 28px;
+        owner: root.state == "dono" || root.state == "dono-fim";
+        scroll: root.state == "dono-fim" ? 1061px : root.state == "participante-fim" ? 783px : 0;
+        people: root.state == "vazio" ? [] : [{ name: "Ana", value: 70, muted: false }, { name: "Bruno", value: 50, muted: true }];
+        matrix: [
+            { label: ["Passar a vez", "/ aprovar", "pedido"], allow: [true, true, true, false] },
+            { label: ["Tirar alguém", "da", "transmissão"], allow: [true, true, false, false] },
+            { label: ["Silenciar", "para todos"], allow: [true, true, false, false] },
+            { label: ["Remover da", "sessão"], allow: [true, true, false, false] },
+            { label: ["Trancar a", "sessão"], allow: [true, true, false, false] },
+            { label: ["Bloquear", "(403)"], allow: [true, false, false, false] },
+            { label: ["Nomear", "moderadores"], allow: [true, false, false, false] },
+            { label: ["Passar a", "coroa"], allow: [true, false, false, false] },
+            { label: ["Mudar", "regras"], allow: [true, false, false, false] },
+            { label: ["Encerrar", "para todos"], allow: [true, false, false, false] },
+        ];
+    }
+}
+
+export component SettingsScreen inherits Window {
+    in property <string> state: "padrao"; // padrao | app, com sufixo -fim = rolada
+    width: 1280px;
+    height: 800px;
+    background: #070708;
+    default-font-family: Tokens.font;
+    default-font-size: Tokens.font-size;
+    SettingsDrawer {
+        x: root.width - 14px - 420px;
+        y: 14px;
+        height: root.height - 28px;
+        show-app: root.state == "app" || root.state == "app-fim";
+        scroll: root.state == "padrao-fim" ? 542px : root.state == "app-fim" ? 697px : 0;
+        app-version: "Você está na versão 0.9.0 do app.";
+    }
+}
