@@ -87,6 +87,8 @@ export component Button inherits Rectangle {
         padding-right: self.padding-left;
         spacing: Tokens.gap;
         alignment: center;
+        // Chrome posiciona o texto em subpixel; o Slint arredonda para a esquerda. 1px à direita (ticket 18).
+        x: icon-only ? 0 : 1px;
         if root.has-icon: VerticalLayout {
             alignment: center;
             Icon {
@@ -102,7 +104,7 @@ export component Button inherits Rectangle {
             font-weight: 600;
             vertical-alignment: center;
             // Chrome arredonda o topo da linha (line-height 1.45) para baixo; o Slint centra a caixa da fonte. 1px acima.
-            y: -1px;
+            y: size == "small" ? 0 : -1px; // .small (14px): o arredondamento cai no centro
             accessible-role: none;
         }
     }

@@ -286,6 +286,16 @@ const stageState = (s) => {
   $('ov-empty-text').textContent = s === 'vez-de' ? 'Ana tem até 1 minuto para começar.' : 'Um de cada vez.';
   $('ov-stream').hidden = s === 'vez-de';
   $('ov-paused-text').textContent = 'Ana pausou. O vídeo volta sozinho.';
+  // "video": quadro fixo (tools/pixel/frame.png) no lugar do <video> e um .glass sobre ele (mesma caixa do pixel.rs).
+  if (s === 'video') {
+    const img = Object.assign(document.createElement('img'), { src: window.__frame });
+    img.style.cssText = 'flex:1;width:100%;min-height:0;object-fit:contain';
+    $('video').replaceWith(img);
+    const g = document.createElement('div');
+    g.className = 'glass'; g.dataset.cell = 'vidro'; g.dataset.self = '';
+    g.style.cssText = 'position:absolute;left:300px;top:240px;width:520px;height:200px;box-sizing:border-box';
+    $('stage').append(g);
+  }
   // Um recorte [data-cell] por filho visível do overlay (título, texto, botão, ícone).
   for (const ov of document.querySelectorAll('.stage .overlay:not([hidden])'))
     for (const [i, c] of [...ov.children].entries()) if (!c.hidden) Object.assign(c.dataset, { cell: `${ov.id}-${i}`, self: '' });
@@ -337,7 +347,7 @@ const SCREENS = {
     },
   } },
   painel: { url: '/painel.html', states: { chat: () => {}, pessoas: () => {}, conexao: () => {}, escondido: () => {} } },
-  palco: { url: '/', states: Object.fromEntries(['livre', 'sua-vez', 'vez-de', 'conectando', 'pausado', 'tocando'].map((s) => [s, s])) },
+  palco: { url: '/', states: Object.fromEntries(['livre', 'sua-vez', 'vez-de', 'conectando', 'pausado', 'tocando', 'video'].map((s) => [s, s])) },
   sessao: { url: '/', states: Object.fromEntries(['padrao', 'ao-vivo', 'pausado', 'vez', 'transmitindo', 'recolhido', 'atalho'].map((k) => [k, session])) },
   // Ticket 14: dlg-setup aberto no app (nativeSources), DOM montado igual a renderSetup/renderAudioApps.
   fonte: { url: '/', states: Object.fromEntries(['padrao', 'erro', 'apps', 'swap'].map((k) => [k, new Function(`(${setupState})(${JSON.stringify(k)})`)])) },
@@ -361,15 +371,17 @@ try {
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
   await page.goto(`http://localhost:${srv.address().port}${sc.url}`, { waitUntil: 'networkidle0' });
   await page.addStyleTag({ content: '#conn{display:none!important} *{caret-color:transparent!important}' + (process.env.EXTRA_CSS ?? '') });
-  await page.evaluate(`window.__state = ${JSON.stringify(state)}; ${drawerPrep}`);
+  await page.evaluate(`window.__state = ${JSON.stringify(state)}; window.__frame = 'data:image/png;base64,${fs.readFileSync(path.join(HERE, 'frame.png')).toString('base64')}'; ${drawerPrep}`);
   await (screen === 'palco' ? page.evaluate(stageState, state) : page.evaluate(sc.states[state], state));
+  if (state === 'video') await page.waitForFunction(() => [...document.images].every((i) => i.complete));
   if (screen === 'sessao' && state === 'atalho') { await page.hover('#s-copy'); await page.evaluate(() => { const r = document.getElementById('s-copy').getBoundingClientRect(); const t = document.createElement('i'); Object.assign(t.style, { position: 'absolute', left: `${r.x + r.width / 2 - 45}px`, top: `${r.bottom + 6}px`, width: '90px', height: '24px' }); t.dataset.cell = 'atalho'; t.dataset.cellSelf = ''; document.body.append(t); }); }
   const fams = await page.evaluate(async () => {
     await document.fonts.ready;
     await Promise.all([...document.fonts].map((f) => (f.status === 'loading' ? f.loaded.catch(() => {}) : 0)));
     return [...new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family))];
   });
-  if (!fams.length) console.warn('AVISO: nenhuma web font carregou (offline?); o diff vai acusar a troca de fonte');
+  // Sem texto visível (ex.: painel/escondido) o Chrome não baixa fonte nenhuma: não é falha de rede.
+  if (!fams.length && await page.evaluate(() => document.body.innerText.trim() !== '')) console.warn('AVISO: nenhuma web font carregou (offline?); o diff vai acusar a troca de fonte');
   const cells = await page.evaluate(() => [...document.querySelectorAll('[data-cell]')].map((e) => {
     // Recorte = caixa do primeiro filho (o componente) + 6px de folga para anel e antialias.
     // Recorte do próprio elemento quando marcado (data-self / data-cell-self), dos ícones e do painel.
