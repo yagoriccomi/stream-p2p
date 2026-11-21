@@ -1,6 +1,6 @@
 // Captura a web de referência em PNG (1280x800, dpr 1), par de `native.exe --render-screen`.
 // Uso: node capture-web.mjs <tela> <estado> <saida.png> --web=<pasta web/> [--w=1280 --h=800]
-// Telas: "home" (página real, estado forçado) e "catalogo" (componentes base com o CSS da web,
+// Telas: "sessao" (topo, pedido, painel de quem transmite e doca), "home" (página real, estado forçado) e "catalogo" (componentes base com o CSS da web,
 // nas mesmas posições de native/ui/catalog.slint). Grava também <saida>.cells.json com os recortes
 // de cada [data-cell] para o diff por componente.
 // Fontes: espera o Google Fonts como a página real (bloquear muda a fonte e gera ~8% sozinho).
@@ -60,6 +60,47 @@ const catalog = (st) => [
     `<svg class="i xl" style="position:absolute;left:380px;top:0;color:var(--violet-text)"><use href="#i-screen-share"/></svg></div>`,
 ].join('\n');
 
+
+// Sessão (ticket 12): página real com a tela session à mostra, palco preto sem overlays e sem painel lateral
+// (ponytail: glow e painel ficam para 11/13; aqui só topo, pedido, painel de quem transmite e doca).
+const session = (st) => {
+  const $ = (id) => document.getElementById(id);
+  const icon = (b, n) => b.querySelector('use').setAttribute('href', `#i-${n}`);
+  document.querySelectorAll('[data-screen]').forEach((e) => { e.hidden = e.dataset.screen !== 'session'; });
+  document.querySelectorAll('.banner').forEach((e) => { e.hidden = true; });
+  document.querySelector('.session').classList.add('side-off');
+  document.querySelectorAll('.overlay').forEach((e) => { e.hidden = true; });
+  $('stage').style.background = '#000';
+  $('people-count').textContent = '(1)';
+  const cell = (el, name) => { el.dataset.cell = name; el.dataset.cellSelf = ''; };
+  cell(document.querySelector('.s-head'), 'topo'); cell(document.querySelector('.s-foot'), 'doca');
+  const live = st !== 'padrao' && st !== 'vez' && st !== 'atalho';
+  const mine = st === 'transmitindo' || st === 'recolhido';
+  $('s-live').hidden = !live || st === 'pausado';
+  $('s-paused').hidden = st !== 'pausado';
+  $('s-who').hidden = !live; $('s-who').textContent = mine ? 'Você ao vivo' : 'Ana ao vivo';
+  $('s-latency').hidden = !live; $('s-latency-ms').textContent = '1200 ms (automático)';
+  if (live) { $('people-count').textContent = '(3)'; $('m-toggle').hidden = false; }
+  const mic = $('f-mic'), deaf = $('f-deafen'), btn = $('f-stream');
+  mic.classList.toggle('off', st !== 'ao-vivo'); if (st === 'ao-vivo') { mic.setAttribute('aria-pressed', 'true'); icon(mic, 'mic'); }
+  if (st === 'ao-vivo') { $('f-unread').hidden = false; deaf.classList.add('off'); deaf.setAttribute('aria-pressed', 'true'); icon(deaf, 'deafen');
+    $('s-code').textContent = 'abcd-12'; $('s-eye').setAttribute('aria-pressed', 'true'); icon($('s-eye'), 'hide-code'); }
+  else $('s-code').textContent = '•••••••';
+  const label = btn.querySelector('span');
+  btn.classList.remove('primary');
+  if (st === 'ao-vivo') { label.textContent = 'Pedir vez'; icon(btn, 'request-turn'); }
+  else if (st === 'pausado') { label.textContent = 'Cancelar'; icon(btn, 'close'); }
+  else if (st === 'vez') { label.textContent = 'Mostrar já'; btn.classList.add('primary'); }
+  btn.hidden = mine;
+  if (st === 'vez') { $('req-banner').hidden = false; $('req-text').textContent = 'Bia pediu a vez (+1 na fila).'; cell($('req-banner'), 'pedido'); }
+  if (st === 'transmitindo') {
+    $('pbar').hidden = false; cell($('pbar'), 'presenter');
+    $('p-quality').replaceChildren(...['720p30', '1080p60', '1440p60'].map((m) => Object.assign(document.createElement('button'), { type: 'button', textContent: m })));
+    $('p-quality').children[1].setAttribute('aria-pressed', 'true');
+  }
+  if (st === 'recolhido') { $('p-chip').hidden = false; cell($('p-chip'), 'chip'); }
+};
+
 const index = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
 const pages = {
   '/catalogo.html': () => {
@@ -84,6 +125,7 @@ const SCREENS = {
     document.getElementById('ready-net-text').textContent = 'Online';
     document.getElementById('bot-add').hidden = true;
   } } },
+  sessao: { url: '/', states: Object.fromEntries(['padrao', 'ao-vivo', 'pausado', 'vez', 'transmitindo', 'recolhido', 'atalho'].map((k) => [k, session])) },
   catalogo: { url: '/catalogo.html', states: { padrao: () => {}, erro: () => {} } },
 };
 const sc = SCREENS[screen];
@@ -99,7 +141,8 @@ try {
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
   await page.goto(`http://localhost:${srv.address().port}${sc.url}`, { waitUntil: 'networkidle0' });
   await page.addStyleTag({ content: '#conn{display:none!important} *{caret-color:transparent!important}' + (process.env.EXTRA_CSS ?? '') });
-  await page.evaluate(sc.states[state]);
+  await page.evaluate(sc.states[state], state);
+  if (state === 'atalho') { await page.hover('#s-copy'); await page.evaluate(() => { const r = document.getElementById('s-copy').getBoundingClientRect(); const t = document.createElement('i'); Object.assign(t.style, { position: 'absolute', left: `${r.x + r.width / 2 - 45}px`, top: `${r.bottom + 6}px`, width: '90px', height: '24px' }); t.dataset.cell = 'atalho'; t.dataset.cellSelf = ''; document.body.append(t); }); }
   const fams = await page.evaluate(async () => {
     await document.fonts.ready;
     await Promise.all([...document.fonts].map((f) => (f.status === 'loading' ? f.loaded.catch(() => {}) : 0)));
@@ -108,10 +151,11 @@ try {
   if (!fams.length) console.warn('AVISO: nenhuma web font carregou (offline?); o diff vai acusar a troca de fonte');
   const cells = await page.evaluate(() => [...document.querySelectorAll('[data-cell]')].map((e) => {
     // Recorte = caixa do primeiro filho (o componente) + 6px de folga para anel e antialias.
-    const r = (e.firstElementChild ?? e).getBoundingClientRect();
+    const r = ('cellSelf' in e.dataset ? e : e.firstElementChild ?? e).getBoundingClientRect();
     const box = e.dataset.cell === 'icons' ? e.getBoundingClientRect() : r;
     return { name: e.dataset.cell, x: Math.floor(box.x) - 6, y: Math.floor(box.y) - 6, w: Math.ceil(box.width) + 12, h: Math.ceil(box.height) + 12 };
   }));
+  if (process.env.DUMP) console.log(JSON.stringify(await page.evaluate((q) => [...document.querySelectorAll(q)].filter((e) => e.offsetParent || e.tagName === 'svg').map((e) => { const r = e.getBoundingClientRect(); return [e.id || e.className?.baseVal || e.className || e.tagName, Math.round(r.x * 10) / 10, Math.round(r.y * 10) / 10, Math.round(r.width * 10) / 10, Math.round(r.height * 10) / 10]; }), process.env.DUMP)));
   await page.screenshot({ path: out });
   if (cells.length) fs.writeFileSync(`${out}.cells.json`, JSON.stringify(cells, null, 1));
   console.log(`${out} ${W}x${H} fontes: ${fams.join(', ') || '(nenhuma)'}${cells.length ? ` recortes: ${cells.length}` : ''}`);

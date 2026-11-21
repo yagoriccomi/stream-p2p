@@ -37,6 +37,7 @@ export component Button inherits Rectangle {
     in property <bool> icon-only;
     in property <string> icon-size: icon-only && size != "sm" ? "md" : "sm";
     in property <bool> pressed-state; // aria-pressed toggle
+    in property <bool> off; // .btn.off: texto error, borda error .5
     in property <bool> enabled: true;
     in property <string> label: root.text;
     callback clicked;
@@ -53,7 +54,7 @@ export component Button inherits Rectangle {
         : kind == "stop" ? Tokens.error
         : kind == "app" ? (hover ? @linear-gradient(135deg, #7f00ff73 0%, #b266ff38 100%) : @linear-gradient(135deg, #7f00ff47 0%, #b266ff24 100%))
         : pressed-state ? Tokens.violet-soft : Tokens.glass-fill;
-    border-color: kind == "primary" || kind == "app" || pressed-state ? Tokens.violet-border
+    border-color: off ? #ff4d4d80 : kind == "primary" || kind == "app" || pressed-state ? Tokens.violet-border
         : kind == "ghost" ? transparent
         : kind == "danger" ? Tokens.danger-line
         : kind == "stop" ? Tokens.error
@@ -62,7 +63,7 @@ export component Button inherits Rectangle {
     drop-shadow-color: kind == "primary" ? Tokens.shadow-primary : transparent;
     drop-shadow-offset-y: Tokens.shadow-primary-y;
     drop-shadow-blur: Tokens.shadow-primary-blur;
-    property <color> fg: kind == "primary" || kind == "stop" || kind == "app" ? #ffffff : kind == "danger" ? Tokens.rec : pressed-state ? Tokens.violet-text : Tokens.text;
+    property <color> fg: off ? Tokens.error : kind == "primary" || kind == "stop" || kind == "app" ? #ffffff : kind == "danger" ? Tokens.rec : pressed-state ? Tokens.violet-text : Tokens.text;
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;

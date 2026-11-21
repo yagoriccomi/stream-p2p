@@ -8,12 +8,16 @@ use std::rc::Rc;
 
 slint::slint! {
     export { Catalog } from "ui/catalog.slint";
+    export { SessionBars } from "ui/session-bars.slint";
 }
 
 pub const W: u32 = 1280;
 pub const H: u32 = 800;
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
-pub const SCREENS: &[(&str, &[&str])] = &[("catalogo", &["padrao", "erro"])];
+pub const SCREENS: &[(&str, &[&str])] = &[
+    ("catalogo", &["padrao", "erro"]),
+    ("sessao", &["padrao", "ao-vivo", "pausado", "vez", "transmitindo", "recolhido", "atalho"]),
+];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 impl Platform for Headless {
@@ -65,14 +69,7 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let _ = slint::platform::set_platform(Box::new(Headless(window.clone()))); // Err only when already set (tests)
     window.set_size(slint::PhysicalSize::new(W, H));
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+    let ui = build(screen, state)?;
     ui.show().map_err(|e| e.to_string())?;
     let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
     window.draw_if_needed(|r| {
@@ -87,21 +84,13 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
 fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     std::env::set_var("SLINT_SCALE_FACTOR", "1");
     slint::BackendSelector::new().renderer_name("skia-software".into()).select().map_err(|e| e.to_string())?;
-    let ui = match screen {
-        "catalogo" => {
-            let c = Catalog::new().map_err(|e| e.to_string())?;
-            c.set_state(state.into());
-            c
-        }
-        _ => return Err(format!("tela desconhecida: {screen}")),
-    };
+    let ui: Rc<Box<dyn Shown>> = Rc::new(build(screen, state)?);
     ui.window().set_size(slint::PhysicalSize::new(W, H));
     let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
-    let (o, weak) = (out.clone(), ui.as_weak());
+    let (o, ui2) = (out.clone(), ui.clone());
     let t = slint::Timer::default();
     t.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(300), move || {
-        let ui = weak.unwrap();
-        *o.borrow_mut() = ui.window().take_snapshot().map_err(|e| e.to_string()).and_then(|b| {
+        *o.borrow_mut() = ui2.window().take_snapshot().map_err(|e| e.to_string()).and_then(|b| {
             if (b.width(), b.height()) != (W, H) {
                 return Err(format!("snapshot {}x{}, esperado {W}x{H} (escala do monitor?)", b.width(), b.height()));
             }
@@ -111,6 +100,37 @@ fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
     });
     ui.run().map_err(|e| e.to_string())?;
     out.replace(Err(String::new()))
+}
+
+/// Component for a screen, already in the state; returned as the common window handle.
+fn build(screen: &str, state: &str) -> Result<Box<dyn Shown>, String> {
+    let e = |e: slint::PlatformError| e.to_string();
+    Ok(match screen {
+        "catalogo" => {
+            let c = Catalog::new().map_err(e)?;
+            c.set_state(state.into());
+            Box::new(c)
+        }
+        "sessao" => {
+            let c = SessionBars::new().map_err(e)?;
+            c.set_state(state.into());
+            Box::new(c)
+        }
+        _ => return Err(format!("tela desconhecida: {screen}")),
+    })
+}
+
+trait Shown {
+    fn show(&self) -> Result<(), slint::PlatformError>;
+    fn hide(&self) -> Result<(), slint::PlatformError>;
+    fn run(&self) -> Result<(), slint::PlatformError>;
+    fn window(&self) -> &slint::Window;
+}
+impl<T: ComponentHandle> Shown for T {
+    fn show(&self) -> Result<(), slint::PlatformError> { ComponentHandle::show(self) }
+    fn hide(&self) -> Result<(), slint::PlatformError> { ComponentHandle::hide(self) }
+    fn run(&self) -> Result<(), slint::PlatformError> { ComponentHandle::run(self) }
+    fn window(&self) -> &slint::Window { ComponentHandle::window(self) }
 }
 
 fn unpremultiply(p: PremultipliedRgbaColor) -> [u8; 4] {
@@ -137,5 +157,13 @@ mod tests {
         assert_eq!(px.len(), (super::W * super::H * 4) as usize);
         assert_eq!(&px[..4], &[0x0a, 0x0a, 0x0b, 0xff]); // Tokens.bg no canto
         assert!(px.chunks(4).any(|p| p[..3] == [0x7f, 0x00, 0xff])); // botão primary pintado
+    }
+
+    #[test]
+    fn every_session_state_renders() {
+        for st in super::SCREENS[1].1 {
+            let px = super::render("sessao", st).unwrap();
+            assert_eq!(&px[..4], &[0, 0, 0, 0xff], "{st}: palco preto no canto");
+        }
     }
 }

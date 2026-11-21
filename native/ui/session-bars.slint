@@ -1,0 +1,313 @@
+// Sessão (ticket 12): barra do topo (.s-head), pedido de vez (.request), painel de quem transmite
+// (.presenter / .presenter-chip) e doca (.s-foot). Geometria de web/styles.css; callbacks ligados na junção (18).
+import { Tokens } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { Button, GlassCard, Kicker, Badge, Switch, Segmented, Icon } from "components.slint";
+
+// [data-key]::after: "Atalho: X" abaixo (topo) ou acima (doca) do botão, no hover.
+component KeyTip inherits Rectangle {
+    in property <string> key;
+    in property <bool> show;
+    in property <bool> below;
+    in property <length> target-w;
+    in property <length> target-h;
+    visible: show;
+    width: t.preferred-width + 18px;
+    height: 12px * 1.2 + 10px;
+    x: (target-w - self.width) / 2;
+    y: below ? target-h + 6px : -self.height - 6px;
+    border-radius: 6px;
+    background: Tokens.raised;
+    border-width: 1px;
+    border-color: Tokens.border;
+    t := Text { text: "Atalho: " + root.key; font-size: 12px; font-weight: 600; color: Tokens.text; }
+}
+
+// Botão com atalho: o tooltip segue o hover (ou `tip` forçado no teste).
+component KeyButton inherits Rectangle {
+    in property <string> key;
+    in property <bool> tip;
+    in property <bool> below;
+    in property <string> text;
+    in property <image> icon;
+    in property <string> kind: "default";
+    in property <string> size: "md";
+    in property <bool> icon-only;
+    in property <bool> pressed-state;
+    in property <string> label: root.text;
+    in property <bool> off;
+    callback clicked;
+    width: b.width;
+    height: b.height;
+    b := Button {
+        text: root.text; icon: root.icon; has-icon: true; kind: root.kind; size: root.size;
+        icon-only: root.icon-only; pressed-state: root.pressed-state; off: root.off; label: root.label;
+        clicked => { root.clicked(); }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    KeyTip { key: root.key; show: root.tip || ta.has-hover; below: root.below; target-w: root.width; target-h: root.height; }
+}
+
+export component TopBar inherits Rectangle {
+    GlassCard { width: 100%; height: 100%; } // vidro sem clip por fora: os tooltips saem da barra
+    in property <string> code;
+    in property <bool> code-shown;
+    in property <bool> live;
+    in property <bool> paused;
+    in property <string> who;
+    in property <string> latency;
+    in property <bool> unread;
+    in property <int> count: 1;
+    in property <bool> metrics;
+    in property <string> tab: "chat"; // "chat" | "people" | "metrics" | ""
+    in property <bool> tip-invite; // teste: tooltip do Convidar à mostra
+    callback eye;
+    callback invite;
+    callback tab-clicked(string);
+    callback settings;
+    height: 64px;
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 10px;
+        spacing: 10px;
+        alignment: start;
+        HorizontalLayout {
+            spacing: 12px;
+            Image { source: Icons.logo; width: 30px; height: 26px; y: (parent.height - 26px) / 2; }
+            Text { text: "STREAM P2P"; font-family: Tokens.title-75; font-weight: 900; font-size: 20px; letter-spacing: 0.8px; color: Tokens.text; vertical-alignment: center; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 36px;
+                background: Tokens.field-fill;
+                border-radius: Tokens.r;
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 2px; spacing: 2px;
+                    Text {
+                        text: root.code-shown ? root.code : "•••••••";
+                        min-width: 66.6px;
+                        font-family: Tokens.mono; font-size: 14px; letter-spacing: 1.12px;
+                        color: Tokens.text; vertical-alignment: center;
+                        accessible-label: "Código da sala: " + self.text;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            kind: "ghost"; size: "sm"; icon-only: true; has-icon: true;
+                            icon: root.code-shown ? Icons.hide-code : Icons.watching;
+                            label: root.code-shown ? "Ocultar código" : "Mostrar código";
+                            clicked => { root.eye(); }
+                        }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            KeyButton { key: "I"; below: true; tip: root.tip-invite; size: "small"; text: "Convidar"; icon: Icons.invite-link; clicked => { root.invite(); } }
+        }
+        if root.live && !root.paused: VerticalLayout { alignment: center; Badge { text: "AO VIVO"; } }
+        if root.live && root.paused: VerticalLayout { alignment: center; Badge { text: "PAUSADO"; kind: "paused"; } }
+        if root.live: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 26.8px;
+                width: wt.preferred-width + 20px;
+                border-radius: self.height / 2;
+                background: #ffffff0f;
+                wt := Text { text: root.who; font-size: 13px; color: Tokens.text; }
+            }
+        }
+        if root.live: HorizontalLayout {
+            spacing: 4px;
+            Icon { size: "sm"; source: Icons.latency; color: Tokens.muted; y: (parent.height - 18px) / 2 - 2px; }
+            Text { text: root.latency + " de atraso"; font-size: 13px; color: Tokens.muted; vertical-alignment: center; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            // .seg.side-tabs: abas de 40x38 sem fundo; aria-pressed = violeta.
+            Rectangle {
+                height: 46px;
+                background: Tokens.field-fill;
+                border-width: 1px; border-color: Tokens.glass-line;
+                border-radius: Tokens.r-big;
+                HorizontalLayout {
+                    padding: 4px; spacing: 3px;
+                    for t in [
+                        { id: "chat", icon: Icons.chat, key: "C", label: "Chat", on: true },
+                        { id: "people", icon: Icons.participants, key: "U", label: "Pessoas", on: true },
+                        { id: "metrics", icon: Icons.signal, key: "", label: "Como tá a conexão", on: root.metrics },
+                    ]: Rectangle {
+                        visible: t.on;
+                        width: t.on ? 40px : 0;
+                        height: 38px;
+                        border-radius: Tokens.r;
+                        border-width: 1px;
+                        border-color: root.tab == t.id ? Tokens.violet-border : transparent;
+                        background: root.tab == t.id ? Tokens.violet-soft : transparent;
+                        accessible-role: button;
+                        accessible-label: t.label;
+                        accessible-checkable: true;
+                        accessible-checked: root.tab == t.id;
+                        accessible-action-default => { root.tab-clicked(t.id); }
+                        Icon { source: t.icon; color: root.tab == t.id ? Tokens.violet-text : Tokens.muted; }
+                        if t.id == "chat" && root.unread: Rectangle {
+                            x: parent.width - 14px; y: 6px; width: 8px; height: 8px; border-radius: 4px; background: Tokens.violet-text;
+                        }
+                        if t.id == "people": Text {
+                            x: parent.width - 2px - self.width; y: 2px;
+                            text: "(" + root.count + ")"; font-size: 10px; font-weight: 700; color: Tokens.text;
+                        }
+                        tta := TouchArea { mouse-cursor: pointer; clicked => { root.tab-clicked(t.id); } }
+                        KeyTip { key: t.key; show: t.key != "" && tta.has-hover; below: true; target-w: parent.width; target-h: parent.height; }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            KeyButton { key: ","; below: true; kind: "ghost"; icon-only: true; icon: Icons.settings; label: "Ajustes"; clicked => { root.settings(); } }
+        }
+    }
+}
+
+// .request: pedido de vez para dono/mod, centralizado em top 84.
+export component RequestBanner inherits GlassCard {
+    in property <string> text;
+    callback yes;
+    callback no;
+    border-color: Tokens.violet-border;
+    height: 66px;
+    width: rl.preferred-width;
+    rl := HorizontalLayout {
+        padding-left: 16px; padding-right: 12px; spacing: 12px;
+        alignment: start;
+        Icon { source: Icons.request-turn; y: (parent.height - 22px) / 2; }
+        Text { text: root.text; min-width: 200px; color: Tokens.text; vertical-alignment: center; }
+        VerticalLayout { alignment: center; Button { text: "Deixar mostrar"; kind: "primary"; clicked => { root.yes(); } } }
+        VerticalLayout { alignment: center; Button { text: "Agora não"; clicked => { root.no(); } } }
+    }
+}
+
+// .presenter: 290px, kicker + recolher, Trocar fonte, Priorizar, Som da tela, Pausar/Parar, Passar vez.
+export component PresenterPanel inherits Rectangle {
+    GlassCard { width: 100%; height: 100%; } // vidro sem clip por fora: os tooltips saem da barra
+    in property <[string]> modes: ["720p30", "1080p60", "1440p60"];
+    in-out property <int> mode: 1;
+    in-out property <bool> audio: true;
+    in property <bool> paused;
+    callback minimize;
+    callback source;
+    callback mode-changed(int);
+    callback audio-toggled(bool);
+    callback pause;
+    callback stop;
+    callback pass;
+    width: 290px;
+    height: pl.preferred-height;
+    pl := VerticalLayout {
+        padding: 15px; // 14 + 1 de borda
+        spacing: 12px;
+        HorizontalLayout {
+            height: 32px;
+            Kicker { text: "SUA TRANSMISSÃO"; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            Button { kind: "ghost"; size: "sm"; icon-only: true; has-icon: true; icon: Icons.chevron-down; label: "Recolher"; clicked => { root.minimize(); } }
+        }
+        Button { text: "Trocar fonte"; has-icon: true; icon: Icons.screen-share; clicked => { root.source(); } }
+        VerticalLayout {
+            spacing: 6px;
+            Text { text: "Priorizar"; font-size: 13px; color: Tokens.muted; }
+            Segmented { items: root.modes; current <=> root.mode; item-h: 34px; label: "Qualidade"; changed(i) => { root.mode-changed(i); } }
+        }
+        Switch { text: "Som da tela"; checked <=> root.audio; toggled(on) => { root.audio-toggled(on); } }
+        HorizontalLayout {
+            spacing: 8px;
+            KeyButton { key: "P"; horizontal-stretch: 1; text: root.paused ? "Retomar" : "Pausar"; icon: root.paused ? Icons.play : Icons.pause; pressed-state: root.paused; clicked => { root.pause(); } }
+            KeyButton { key: "T"; horizontal-stretch: 1; text: "Parar"; kind: "stop"; icon: Icons.stop; clicked => { root.stop(); } }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button { text: "Passar vez"; kind: "ghost"; size: "small"; has-icon: true; icon: Icons.pass-turn; clicked => { root.pass(); } }
+        }
+    }
+}
+
+// .presenter-chip: pílula recolhida.
+export component PresenterChip inherits GlassCard {
+    callback expand;
+    border-radius: self.height / 2;
+    height: 39.4px;
+    width: cl.preferred-width;
+    accessible-role: button;
+    accessible-label: "Sua transmissão";
+    accessible-action-default => { root.expand(); }
+    TouchArea { mouse-cursor: pointer; clicked => { root.expand(); } }
+    cl := HorizontalLayout {
+        padding-left: 7px; padding-right: 13px; spacing: 10px;
+        VerticalLayout { alignment: center; Badge { text: "AO VIVO"; } }
+        Text { text: "Sua transmissão"; font-size: 14px; font-weight: 600; color: Tokens.text; vertical-alignment: center; }
+        Icon { size: "sm"; source: Icons.chevron-down; y: (parent.height - 18px) / 2; }
+    }
+}
+
+// .s-foot: mic (.off vermelho), ouvir, volume, botão do meio, tela cheia, Sair.
+export component Dock inherits Rectangle {
+    GlassCard { width: 100%; height: 100%; } // vidro sem clip por fora: os tooltips saem da barra
+    in property <bool> mic;
+    in property <bool> deafened;
+    in property <string> stream: "mostrar"; // "mostrar" | "ja" | "pedir" | "cancelar" | "" (escondido)
+    callback mic-clicked;
+    callback deafen-clicked;
+    callback volume;
+    callback stream-clicked;
+    callback fullscreen;
+    callback leave;
+    height: 62px;
+    width: dl.preferred-width;
+    dl := HorizontalLayout {
+        padding: 9px; spacing: 8px;
+        KeyButton { key: "M"; icon-only: true; icon: root.mic ? Icons.mic : Icons.mic-off; pressed-state: root.mic; off: !root.mic; label: root.mic ? "Desligar microfone" : "Ligar microfone"; clicked => { root.mic-clicked(); } }
+        KeyButton { key: "D"; icon-only: true; icon: root.deafened ? Icons.deafen : Icons.headphones; pressed-state: root.deafened; off: root.deafened; label: root.deafened ? "Voltar a ouvir" : "Parar de ouvir todos"; clicked => { root.deafen-clicked(); } }
+        Button { icon-only: true; has-icon: true; icon: Icons.volume; label: "Volume e sala"; clicked => { root.volume(); } }
+        if root.stream != "": KeyButton {
+            key: "T";
+            kind: root.stream == "ja" ? "primary" : "default";
+            text: root.stream == "ja" ? "Mostrar já" : root.stream == "pedir" ? "Pedir vez" : root.stream == "cancelar" ? "Cancelar" : "Mostrar tela";
+            icon: root.stream == "pedir" ? Icons.request-turn : root.stream == "cancelar" ? Icons.close : Icons.screen-share;
+            clicked => { root.stream-clicked(); }
+        }
+        KeyButton { key: "F"; icon-only: true; icon: Icons.fullscreen; label: "Tela cheia"; clicked => { root.fullscreen(); } }
+        Button { text: "Sair"; kind: "danger"; has-icon: true; icon: Icons.leave; size: "md"; clicked => { root.leave(); } }
+    }
+}
+
+// Tela de teste (--render-screen sessao <estado>): palco preto com as barras nos lugares da web.
+export component SessionBars inherits Window {
+    in property <string> state: "padrao"; // padrao | ao-vivo | pausado | vez | transmitindo | recolhido | atalho
+    property <bool> live: state == "ao-vivo" || state == "pausado" || state == "transmitindo" || state == "recolhido";
+    property <bool> mine: state == "transmitindo" || state == "recolhido";
+    width: 1280px;
+    height: 800px;
+    background: #000;
+    default-font-family: Tokens.font;
+    default-font-size: Tokens.font-size;
+    TopBar {
+        x: 14px; y: 14px; width: 1252px;
+        code: "abcd-12"; code-shown: state == "ao-vivo";
+        live: root.live; paused: state == "pausado";
+        who: root.mine ? "Você ao vivo" : "Ana ao vivo";
+        latency: "1200 ms (automático)";
+        unread: state == "ao-vivo"; count: root.live ? 3 : 1; metrics: root.live;
+        tip-invite: state == "atalho";
+    }
+    if state == "vez": RequestBanner { x: (1280px - self.width) / 2; y: 84px; text: "Bia pediu a vez (+1 na fila)."; }
+    if state == "transmitindo": PresenterPanel { x: 14px; y: 84px; }
+    if state == "recolhido": PresenterChip { x: 14px; y: 84px; }
+    Dock {
+        x: (1280px - self.width) / 2; y: 800px - 14px - self.height;
+        mic: state == "ao-vivo"; deafened: state == "ao-vivo";
+        stream: root.mine ? "" : state == "vez" ? "ja" : state == "ao-vivo" ? "pedir" : state == "pausado" ? "cancelar" : "mostrar";
+    }
+}
