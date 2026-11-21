@@ -134,10 +134,7 @@ export component SourceDialog inherits Rectangle {
         }
         if !swap: Section {
             SectionTitle { text: "PRIORIZAR"; }
-            HorizontalLayout {
-                alignment: LayoutAlignment.start;
-                Segmented { label: "Qualidade"; items: modes; current <=> root.mode; changed(i) => { root.mode-changed(i); } }
-            }
+            Segmented { label: "Qualidade"; items: modes; current <=> root.mode; changed(i) => { root.mode-changed(i); } }
             VerticalLayout {
                 spacing: 8px;
                 Text { text: "Upload (Mbps)"; font-size: 14px; font-weight: 600; color: Tokens.text; }
