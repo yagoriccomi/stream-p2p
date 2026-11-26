@@ -304,8 +304,6 @@ export component Backdrop inherits Rectangle {
 // Tela de pixel "avisos": mesmas posições de AVISOS em tools/pixel/capture-web.mjs.
 export component Avisos inherits Window {
     in property <string> state: "menus"; // "menus" | "toasts" | "faixas" | "apelido" | "passar"
-    width: 1280px;
-    height: 800px;
     background: Tokens.bg;
     default-font-family: Tokens.font;
     default-font-size: Tokens.font-size;
@@ -343,7 +341,7 @@ export component Avisos inherits Window {
         }
     }
     if root.state == "toasts": ToastStack {
-        x: 1280px - 16px - Tokens.toast-w; y: 0; width: Tokens.toast-w; height: 800px - 16px;
+        x: root.width - 16px - Tokens.toast-w; y: 0; width: Tokens.toast-w; height: root.height - 16px;
         Toast { kind: "ok"; title: "Link copiado."; }
         Toast { kind: "info"; title: "Aviso"; reason: "Você pediu a vez."; }
         Toast { kind: "info"; code: "429"; title: "Devagar"; reason: "Espere um pouco antes de tentar de novo."; }
@@ -353,18 +351,18 @@ export component Avisos inherits Window {
         }
     }
     if root.state == "faixas": Rectangle {
-        UpdateBanner { x: 0; y: 0; width: 1280px; }
-        ConnBanner { x: (1280px - self.width) / 2; y: 120px; }
+        UpdateBanner { x: 0; y: 0; width: root.width; }
+        ConnBanner { x: (root.width - self.width) / 2; y: 120px; }
     }
     if root.state == "apelido": Backdrop {
         RenameDialog {
-            x: (1280px - self.width) / 2; y: (800px - self.height) / 2;
+            x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
             name: ""; error-code: "400"; error: "Escolha um apelido.";
         }
     }
     if root.state == "passar": Backdrop {
         PassTurnDialog {
-            x: (1280px - self.width) / 2; y: (800px - self.height) / 2;
+            x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
             people: [
                 { name: "Bruno", initials: "B", asked: true },
                 { name: "Ana Souza", initials: "AS" },

@@ -444,8 +444,6 @@ export component SettingsDrawer inherits Drawer {
 // Telas do --render-screen: a gaveta aberta sobre o fundo com o ::backdrop .3 da web.
 export component VolumeScreen inherits Window {
     in property <string> state: "dono"; // dono | participante | vazio, com sufixo -fim = rolada
-    width: 1280px;
-    height: 800px;
     background: #070708;
     default-font-family: Tokens.font;
     default-font-size: Tokens.font-size;
@@ -473,8 +471,6 @@ export component VolumeScreen inherits Window {
 
 export component SettingsScreen inherits Window {
     in property <string> state: "padrao"; // padrao | app, com sufixo -fim = rolada
-    width: 1280px;
-    height: 800px;
     background: #070708;
     default-font-family: Tokens.font;
     default-font-size: Tokens.font-size;

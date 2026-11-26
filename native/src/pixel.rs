@@ -1,5 +1,5 @@
 //! Test render mode (pixel tickets): `native.exe --render-screen <screen> <state> <out.png>`.
-//! Slint software renderer, 1280x800 at scale 1, state forced by name; no window, no GPU.
+//! Slint software renderer, SP2P_PIXEL_SIZE (default 1920x1080) at scale 1, state forced by name; no window, no GPU.
 //! native/tools/pixel/pixel-all.py compares the PNG with the web captured at the same size.
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -17,20 +17,18 @@ slint::slint! {
     import { Stage } from "ui/stage.slint";
     // Telas não herdam Window (o roteador as embute); aqui só as envelopa para renderizar.
     export component HomeShot inherits Window {
-        width: 1280px; height: 800px;
         in property <string> net-state <=> s.net-state;
         in property <string> net-text <=> s.net-text;
         in property <string> cap-state <=> s.cap-state;
         in property <string> cap-text <=> s.cap-text;
         in property <string> create-error <=> s.create-error;
-        s := HomeScreen {}
+        s := HomeScreen { width: 100%; height: 100%; }
     }
     export component JoinShot inherits Window {
-        width: 1280px; height: 800px;
         in-out property <string> code <=> s.code;
         in-out property <bool> code-shown <=> s.code-shown;
         in-out property <int> voice <=> s.voice;
-        s := JoinScreen {}
+        s := JoinScreen { width: 100%; height: 100%; }
     }
     export component StageScreen inherits Window {
         in property <string> state <=> s.state;
@@ -38,8 +36,7 @@ slint::slint! {
         in property <bool> has-video;
         in property <image> video;
         in property <image> video-blur;
-        width: 1280px; height: 800px;
-        s := Stage { }
+        s := Stage { width: 100%; height: 100%; }
         // Estado "video": quadro fixo + um vidro sobre ele, como o BlurCut de app.slint (blur 1/4 esticado).
         if has-video: Image { width: 100%; height: 100%; source: root.video; image-fit: contain; }
         if has-video: Rectangle {
@@ -51,8 +48,13 @@ slint::slint! {
     }
 }
 
-pub const W: u32 = 1280;
-pub const H: u32 = 800;
+/// Render size: SP2P_PIXEL_SIZE=WxH (pixel-all passes it), default 1920x1080.
+pub fn size() -> (u32, u32) {
+    std::env::var("SP2P_PIXEL_SIZE").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    }).unwrap_or((1920, 1080))
+}
 /// Screens and their states; pixel-all reads this list through `--render-screen list`.
 pub const SCREENS: &[(&str, &[&str])] = &[
     ("catalogo", &["padrao", "erro"]),
@@ -100,7 +102,8 @@ pub fn main(argv: &[String]) -> i32 {
     match if skia { render_skia(screen, state) } else { render(screen, state) } {
         Ok(rgba) => match save_png(out, &rgba) {
             Ok(()) => {
-                println!("{out} {W}x{H}");
+                let (w, h) = size();
+                println!("{out} {w}x{h}");
                 0
             }
             Err(e) => {
@@ -247,15 +250,17 @@ pub fn render(screen: &str, state: &str) -> Result<Vec<u8>, String> {
         w
     });
     let window = WIN.with(|w| w.clone());
-    window.set_size(slint::PhysicalSize::new(W, H));
+    let (w, h) = size();
+    window.set_size(slint::PhysicalSize::new(w, h));
     with_ui!(screen, state, |ui| draw(&window, ui))
 }
 
 fn draw(window: &MinimalSoftwareWindow, ui: impl ComponentHandle) -> Result<Vec<u8>, String> {
     ui.show().map_err(|e| e.to_string())?;
-    let mut buf = vec![PremultipliedRgbaColor::default(); (W * H) as usize];
+    let (w, h) = size();
+    let mut buf = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
     window.draw_if_needed(|r| {
-        r.render(&mut buf, W as usize);
+        r.render(&mut buf, w as usize);
     });
     ui.hide().map_err(|e| e.to_string())?;
     Ok(buf.iter().flat_map(|p| unpremultiply(*p)).collect())
@@ -270,15 +275,16 @@ fn render_skia(screen: &str, state: &str) -> Result<Vec<u8>, String> {
 }
 
 fn snapshot<C: ComponentHandle + 'static>(ui: C) -> Result<Vec<u8>, String> {
-    ui.window().set_size(slint::PhysicalSize::new(W, H));
+    let (sw, sh) = size();
+    ui.window().set_size(slint::PhysicalSize::new(sw, sh));
     let out = Rc::new(std::cell::RefCell::new(Err("sem quadro".to_string())));
     let (o, weak) = (out.clone(), ui.as_weak());
     let t = slint::Timer::default();
     t.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(300), move || {
         let ui = weak.unwrap();
         *o.borrow_mut() = ui.window().take_snapshot().map_err(|e| e.to_string()).and_then(|b| {
-            if (b.width(), b.height()) != (W, H) {
-                return Err(format!("snapshot {}x{}, esperado {W}x{H} (escala do monitor?)", b.width(), b.height()));
+            if (b.width(), b.height()) != (sw, sh) {
+                return Err(format!("snapshot {}x{}, esperado {sw}x{sh} (escala do monitor?)", b.width(), b.height()));
             }
             Ok(b.as_bytes().to_vec())
         });
@@ -298,7 +304,8 @@ fn unpremultiply(p: PremultipliedRgbaColor) -> [u8; 4] {
 
 fn save_png(path: &str, rgba: &[u8]) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), W, H);
+    let (w, h) = size();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().and_then(|mut w| w.write_image_data(rgba)).map_err(|e| e.to_string())
@@ -309,7 +316,7 @@ mod tests {
     #[test]
     fn catalog_renders_opaque_background() {
         let px = super::render("catalogo", "padrao").unwrap();
-        assert_eq!(px.len(), (super::W * super::H * 4) as usize);
+        assert_eq!(px.len(), { let (w, h) = super::size(); w * h * 4 } as usize);
         assert_eq!(&px[..4], &[0x0a, 0x0a, 0x0b, 0xff]); // Tokens.bg no canto
         assert!(px.chunks(4).any(|p| p[..3] == [0x7f, 0x00, 0xff])); // botão primary pintado
     }

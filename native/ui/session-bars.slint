@@ -288,13 +288,11 @@ export component SessionBars inherits Window {
     in property <string> state: "padrao"; // padrao | ao-vivo | pausado | vez | transmitindo | recolhido | atalho
     property <bool> live: state == "ao-vivo" || state == "pausado" || state == "transmitindo" || state == "recolhido";
     property <bool> mine: state == "transmitindo" || state == "recolhido";
-    width: 1280px;
-    height: 800px;
     background: #000;
     default-font-family: Tokens.font;
     default-font-size: Tokens.font-size;
     TopBar {
-        x: 14px; y: 14px; width: 1252px;
+        x: 14px; y: 14px; width: root.width - 28px;
         code: "abcd-12"; code-shown: state == "ao-vivo";
         live: root.live; paused: state == "pausado";
         who: root.mine ? "Você ao vivo" : "Ana ao vivo";
@@ -302,11 +300,11 @@ export component SessionBars inherits Window {
         unread: state == "ao-vivo"; count: root.live ? 3 : 1; metrics: root.live;
         tip-invite: state == "atalho";
     }
-    if state == "vez": RequestBanner { x: (1280px - self.width) / 2; y: 84px; text: "Bia pediu a vez (+1 na fila)."; }
+    if state == "vez": RequestBanner { x: (root.width - self.width) / 2; y: 84px; text: "Bia pediu a vez (+1 na fila)."; }
     if state == "transmitindo": PresenterPanel { x: 14px; y: 84px; }
     if state == "recolhido": PresenterChip { x: 14px; y: 84px; }
     Dock {
-        x: (1280px - self.width) / 2; y: 800px - 14px - self.height;
+        x: (root.width - self.width) / 2; y: root.height - 14px - self.height;
         mic: state == "ao-vivo"; deafened: state == "ao-vivo";
         stream: root.mine ? "" : state == "vez" ? "ja" : state == "ao-vivo" ? "pedir" : state == "pausado" ? "cancelar" : "mostrar";
     }

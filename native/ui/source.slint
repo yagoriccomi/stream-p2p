@@ -178,8 +178,6 @@ export component SourceDialog inherits Rectangle {
 // Tela de teste do --render-screen fonte: diálogo centrado, max-height 100vh-32 (corta como o scroll da web no topo).
 export component SourceScreen inherits Window {
     in property <string> state;
-    width: 1280px;
-    height: 800px;
     background: Tokens.bg;
     Rectangle { background: Tokens.backdrop; }
     property <length> max-h: self.height - 32px;
