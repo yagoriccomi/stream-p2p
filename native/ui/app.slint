@@ -98,6 +98,32 @@ export component App inherits Window {
     callback copy-invite();
     callback fullscreen();
     callback leave();
+    // Ticket 19: controles pendentes (Volume, Ajustes, PresenterPanel, SourceDialog).
+    in-out property <float> stream-volume: 100;
+    in-out property <bool> stream-muted;
+    callback stream-volume-changed(float);
+    callback stream-mute-toggled(bool);
+    in property <string> mic-device: "Padrão";
+    callback pick-mic;
+    in-out property <float> mic-gain: 100;
+    callback mic-gain-changed(float);
+    in property <bool> is-owner;
+    in-out property <bool> rule-locked;
+    in-out property <bool> rule-auto-approve;
+    in-out property <bool> rule-presenter-can-pass: true;
+    callback rule-toggled(string, bool);
+    callback end-all;
+    in property <string> app-version;
+    in property <string> latency-label: "Automático (recomendado)";
+    callback pick-latency;
+    in-out property <string> upload-input: "";
+    in-out property <bool> stream-audio: true;
+    callback stream-audio-toggled(bool);
+    in-out property <int> source-category: 0;
+    in property <int> monitor-count;
+    in property <int> window-count;
+    callback source-category-changed(int);
+    callback upload-edited(string);
     // Modelos das telas novas, montados em ui.rs a partir dos de cima (Slint não mapeia listas).
     in property <[SidePerson]> side-people;
     in property <[SourceItem]> source-items;
@@ -146,6 +172,7 @@ export component App inherits Window {
 
         if root.screen == "home": HomeScreen {
             width: root.width; height: root.height;
+            show-download: false;
             create-name <=> root.name;
             home-code <=> root.watch-code;
             create(n) => { root.name = n; root.screen = "sessao"; }
@@ -205,10 +232,11 @@ export component App inherits Window {
                 mode: root.priority-index;
                 modes: root.priorities;
                 paused: root.paused;
-                audio: root.show-apps;
+                audio <=> root.stream-audio;
                 minimize => { root.chip = true; }
                 source => { root.setup = true; }
                 mode-changed(i) => { root.priority-index = i; root.priority-changed(i); }
+                audio-toggled(on) => { root.stream-audio-toggled(on); }
                 pause => { root.act("pause", ""); }
                 stop => { root.toggle(); }
                 pass => { root.passing = true; }
@@ -251,25 +279,45 @@ export component App inherits Window {
             dismissed => { root.drawer = ""; }
             if root.drawer == "volume": VolumeDrawer {
                 x: parent.width - Tokens.edge - self.width; y: Tokens.edge; height: parent.height - 2 * Tokens.edge;
+                owner: root.is-owner;
+                stream-volume <=> root.stream-volume;
+                stream-muted <=> root.stream-muted;
                 voice-volume: root.voice-level * 50;
                 voice-muted <=> root.voice-muted;
-                push-to-talk <=> root.ptt;
+                mic-device: root.mic-device;
                 out-device: root.outputs[root.output-index];
+                mic-gain <=> root.mic-gain;
+                push-to-talk <=> root.ptt;
+                rule-locked <=> root.rule-locked;
+                rule-auto-approve <=> root.rule-auto-approve;
+                rule-presenter-can-pass <=> root.rule-presenter-can-pass;
                 close => { root.drawer = ""; }
+                stream-volume-changed(v) => { root.stream-volume-changed(v); }
+                stream-mute-toggled(m) => { root.stream-mute-toggled(m); }
                 voice-volume-changed(v) => { root.voice-level = v / 50; root.voice-changed(); }
                 voice-mute-toggled(m) => { root.voice-changed(); }
                 person-volume-changed(i, v) => { root.volume(root.people[i].id, v / 50); }
                 person-mute-toggled(i, m) => { root.volume(root.people[i].id, m ? 0 : root.people[i].vol); }
+                pick-mic => { root.pick-mic(); }
                 pick-output => { root.output-index = mod(root.output-index + 1, root.outputs.length); root.voice-changed(); }
+                mic-gain-changed(v) => { root.mic-gain-changed(v); }
                 option-toggled(k, c) => { if k == "ptt" { root.voice-changed(); } }
+                rule-toggled(k, v) => { root.rule-toggled(k, v); }
+                end-all => { root.end-all(); }
             }
             if root.drawer == "ajustes": SettingsDrawer {
                 x: parent.width - Tokens.edge - self.width; y: Tokens.edge; height: parent.height - 2 * Tokens.edge;
                 codec: root.codecs[root.codec-index];
                 priority: root.priorities[root.priority-index];
+                latency: root.latency-label;
+                upload <=> root.upload-input;
+                show-app: true;
+                show-app-check: false;
+                app-version: root.app-version;
                 close => { root.drawer = ""; }
                 pick-codec => { if !root.live && !root.starting { root.codec-index = mod(root.codec-index + 1, root.codecs.length); root.codec-changed(root.codec-index); } }
                 pick-priority => { root.priority-index = mod(root.priority-index + 1, 3); root.priority-changed(root.priority-index); }
+                pick-latency => { root.pick-latency(); }
                 save => { root.drawer = ""; }
             }
         }
@@ -278,20 +326,25 @@ export component App inherits Window {
             SourceDialog {
                 x: (parent.width - self.width) / 2; y: max(16px, (parent.height - self.preferred-height) / 2);
                 swap: root.live;
-                monitor-count: root.sources.length;
+                category <=> root.source-category;
+                monitor-count: root.monitor-count;
+                window-count: root.window-count;
                 sources: root.source-items;
                 selected <=> root.source-index;
                 modes: root.priorities;
                 mode <=> root.priority-index;
-                upload: "";
+                upload <=> root.upload-input;
                 measured: root.measured ? root.upload-text : "";
                 quota: root.measured ? "" : root.upload-text;
-                audio: root.show-apps;
+                audio <=> root.stream-audio;
                 show-apps: root.show-apps;
                 apps: root.src-apps;
+                category-changed(i) => { root.source-category-changed(i); }
                 source-picked(i) => { root.source-index = i; root.source-changed(i); }
                 mode-changed(i) => { root.priority-changed(i); }
+                upload-edited(t) => { root.upload-edited(t); }
                 measure => { root.measure(); }
+                audio-toggled(on) => { root.stream-audio-toggled(on); }
                 app-toggled(i, on) => { root.app-toggled(root.apps[i].name, on); }
                 start => { root.setup = false; if !root.live && !root.starting { root.toggle(); } }
                 close => { root.setup = false; }

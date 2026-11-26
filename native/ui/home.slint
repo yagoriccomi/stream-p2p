@@ -37,6 +37,7 @@ export component HomeScreen inherits Rectangle {
     in-out property <string> create-name;
     in-out property <string> home-code;
     in-out property <int> voice; // 0 falar, 1 só ouvir
+    in property <bool> show-download: true;
     callback create(string);
     callback join(string, int);
     callback download-app;
@@ -60,7 +61,7 @@ export component HomeScreen inherits Rectangle {
     }
 
     GlassCard {
-        x: 106px; y: 445px; width: 526px; height: root.create-error == "" ? 267px : 300px;
+        x: 106px; y: 445px; width: 526px; height: root.show-download ? (root.create-error == "" ? 267px : 300px) : (root.create-error == "" ? 218px : 251px);
         Kicker { x: 23px; y: 23px; text: "CRIAR SALA"; }
         Text { x: 23px; y: 51px; text: "Como te chamam?"; font-size: 14px; font-weight: 600; color: Tokens.text; }
         TextField { x: 23px; y: 79px; width: 480px; text <=> root.create-name; invalid: root.create-error != ""; label: "Como te chamam?"; accepted(t) => { root.create(t); } }
@@ -70,12 +71,12 @@ export component HomeScreen inherits Rectangle {
             text: "Criar sala"; kind: "primary"; size: "big";
             clicked => { root.create(root.create-name); }
         }
-        Button {
+        if root.show-download: Button {
             x: 150px; y: root.create-error == "" ? 143px : 176px; width: 180px;
             text: "App Windows"; size: "big"; has-icon: true; icon: Icons.download;
             clicked => { root.download-app(); }
         }
-        Rectangle {
+        if root.show-download: Rectangle {
             x: 23px; y: root.create-error == "" ? 209px : 242px; width: 480px; height: 35px;
             border-radius: 10px; background: #7f00ff1a;
             Rectangle { x: 0; width: 3px; background: Tokens.violet-text; }
