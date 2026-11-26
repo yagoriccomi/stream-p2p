@@ -143,7 +143,7 @@ export component SourceDialog inherits Rectangle {
                     TextField { label: "Upload (Mbps)"; text <=> root.upload; invalid: upload-error != ""; edited(t) => { root.upload-edited(t); } }
                     Button { text: "Medir"; clicked => { root.measure(); } }
                 }
-                if measured != "": Text { text: measured; font-size: 13px; color: Tokens.live; }
+                if measured != "": Text { text: measured; font-size: 13px; height: 13px * 1.45; vertical-alignment: center; color: Tokens.live; }
                 if upload-error != "": HorizontalLayout {
                     spacing: 8px;
                     VerticalLayout { padding-top: 1px; alignment: LayoutAlignment.start; Icon { source: Icons.alert; size: "sm"; color: Tokens.error; } }
@@ -155,20 +155,23 @@ export component SourceDialog inherits Rectangle {
                                 Text { text: upload-error-code; font-family: Tokens.mono; font-weight: 500; font-size: 13px; height: 13px * 1.45; vertical-alignment: center; color: Tokens.error; } }
                         }
                     }
-                    Text { text: upload-error; font-size: 14px; color: Tokens.error; wrap: word-wrap; horizontal-stretch: 1; }
+                    Text { text: upload-error; font-size: 14px; min-height: 14px * 1.45; color: Tokens.error; wrap: word-wrap; horizontal-stretch: 1; }
                 }
             }
-            Text { text: quota; font-size: 14px; color: quota-warn ? Tokens.warn : Tokens.muted; wrap: word-wrap; }
+            // Slint sem line-height e Inter estática mede ~3% mais estreita: folga à direita e altura de 2 linhas de 1.45 imitam a quebra da web.
+            // ponytail: quota de 3+ linhas fica com entrelinha do Slint; trocar por linhas explícitas se aparecer.
+            HorizontalLayout { padding-right: 20px; Text { text: quota; font-size: 14px; min-height: 2 * 14px * 1.45; color: quota-warn ? Tokens.warn : Tokens.muted; wrap: word-wrap; } }
         }
         if !swap: Section {
             Switch { text: "Som da tela"; hint: "Dá para ligar e desligar ao vivo."; checked <=> root.audio; toggled(on) => { root.audio-toggled(on); } }
         }
         if !swap && show-apps: Section {
             SectionTitle { text: "ÁUDIO TOTAL"; }
-            for a[i] in apps: Switch { text: a.name; hint: a.usage; checked: a.on; toggled(on) => { root.app-toggled(i, on); } }
+            // #apps-list: switches colados (sem gap); vazio ainda ocupa um gap no flex da web.
+            VerticalLayout { for a[i] in apps: Switch { text: a.name; hint: a.usage; inline: true; checked: a.on; toggled(on) => { root.app-toggled(i, on); } } }
             if apps.length == 0: Text {
                 text: "Nenhum app usando som ou microfone agora. Abra um jogo ou player e ele aparece aqui; o que você desligar fica fora da transmissão.";
-                font-size: 13px; color: Tokens.muted; wrap: word-wrap;
+                font-size: 13px; min-height: 2 * 13px * 1.45; color: Tokens.muted; wrap: word-wrap;
             }
         }
         Button { kind: "primary"; size: "big"; width: 100%; has-icon: true; icon: Icons.play; text: swap ? "Trocar fonte" : "Começar a transmitir"; clicked => { root.start(); } }

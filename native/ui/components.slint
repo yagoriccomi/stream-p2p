@@ -193,6 +193,7 @@ export component Badge inherits Rectangle {
 export component Switch inherits Rectangle {
     in property <string> text;
     in property <string> hint;
+    in property <bool> inline; // hint na mesma linha (lista de apps da web)
     in-out property <bool> checked;
     callback toggled(bool);
     property <bool> kbd;
@@ -217,8 +218,9 @@ export component Switch inherits Rectangle {
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
-            Text { text: root.text; font-size: 15px; color: Tokens.text; }
-            if root.hint != "": Text { text: root.hint; font-size: Tokens.small; color: Tokens.muted; }
+            if !root.inline: Text { text: root.text; font-size: 15px; color: Tokens.text; }
+            if root.inline: HorizontalLayout { alignment: start; Text { text: root.text; font-size: 15px; color: Tokens.text; } Text { text: " " + root.hint; font-size: Tokens.small; color: Tokens.muted; vertical-alignment: center; } }
+            if root.hint != "" && !root.inline: Text { text: root.hint; font-size: Tokens.small; color: Tokens.muted; }
         }
         VerticalLayout {
             alignment: center;

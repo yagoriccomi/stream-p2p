@@ -226,7 +226,7 @@ component Drawer inherits Rectangle {
         width: parent.width - 2px;
         height: parent.height - 2px;
         viewport-height: lay.preferred-height;
-        viewport-y: -root.scroll;
+        viewport-y: -min(root.scroll, max(0px, self.viewport-height - self.height));
         lay := VerticalLayout {
             padding: 22px;
             spacing: 18px;
@@ -452,7 +452,7 @@ export component VolumeScreen inherits Window {
         y: 14px;
         height: root.height - 28px;
         owner: root.state == "dono" || root.state == "dono-fim";
-        scroll: root.state == "dono-fim" ? 1061px : root.state == "participante-fim" ? 783px : 0;
+        scroll: root.state == "dono-fim" || root.state == "participante-fim" ? 100000px : 0; // scrollTop = scrollHeight: fim em qualquer altura
         people: root.state == "vazio" ? [] : [{ name: "Ana", value: 70, muted: false }, { name: "Bruno", value: 50, muted: true }];
         matrix: [
             { label: ["Passar a vez", "/ aprovar", "pedido"], allow: [true, true, true, false] },
@@ -479,7 +479,7 @@ export component SettingsScreen inherits Window {
         y: 14px;
         height: root.height - 28px;
         show-app: root.state == "app" || root.state == "app-fim";
-        scroll: root.state == "padrao-fim" ? 542px : root.state == "app-fim" ? 697px : 0;
+        scroll: root.state == "padrao-fim" || root.state == "app-fim" ? 100000px : 0;
         app-version: "Você está na versão 0.9.0 do app.";
     }
 }
