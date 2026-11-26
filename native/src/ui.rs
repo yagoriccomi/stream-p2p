@@ -563,7 +563,9 @@ fn voice_cmd(c: &mut Child, a: &App) {
     let master = if a.get_voice_muted() { 0.0 } else { a.get_voice_level() };
     let i = a.get_output_index(); // 0 = "Padrão do sistema"
     let out = if i > 0 { OUTS.with(|o| o.borrow().get(i as usize - 1).cloned()).unwrap_or_default() } else { String::new() };
-    cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down(), "master": master, "out": out}));
+    let mic_dev = MIC_ID.with(|id| id.borrow().clone());
+    let mic_gain = a.get_mic_gain() / 100.0;
+    cmd(c, json!({"cmd": "voice", "mic": a.get_mic_on(), "deaf": a.get_deaf(), "ptt": a.get_ptt(), "pttDown": a.get_ptt_down(), "master": master, "out": out, "micDev": mic_dev, "micGain": mic_gain}));
 }
 
 /// "Silenciar mic" of the tray: same as the M key / mic button, so the child gets `{"cmd":"voice","mic"}`
@@ -625,6 +627,9 @@ thread_local! {
     static SESSION: std::cell::RefCell<(serde_json::Value, String)> = Default::default();
     /// Output device ids, in the order of the "Saída" list after "Padrão do sistema".
     static OUTS: std::cell::RefCell<Vec<String>> = Default::default();
+    /// Input devices ("", "Padrão") followed by voice::inputs(), and currently selected mic id.
+    static MICS: std::cell::RefCell<Vec<(String, String)>> = Default::default();
+    static MIC_ID: std::cell::RefCell<String> = Default::default();
 }
 
 fn set_apps(a: &App, rows: Vec<AudioApp>) {
@@ -681,7 +686,24 @@ fn render_turn(a: &App) {
 fn on_event(a: &App, m: serde_json::Value) {
     match m["type"].as_str().unwrap_or_default() {
         "session" => {
-            SESSION.with(|s| *s.borrow_mut() = (m["session"].clone(), m["me"].as_str().unwrap_or_default().into()));
+            let s = &m["session"];
+            let me = m["me"].as_str().unwrap_or_default();
+            let is_owner = !me.is_empty()
+                && (s["ownerId"].as_str() == Some(me)
+                    || s["members"].as_array().into_iter().flatten().any(|p| p["id"] == me && p["role"] == "owner"));
+            a.set_is_owner(is_owner);
+            if let Some(st) = s["settings"].as_object() {
+                if let Some(v) = st.get("locked").and_then(|v| v.as_bool()) {
+                    a.set_rule_locked(v);
+                }
+                if let Some(v) = st.get("autoApprove").and_then(|v| v.as_bool()) {
+                    a.set_rule_auto_approve(v);
+                }
+                if let Some(v) = st.get("presenterCanPass").and_then(|v| v.as_bool()) {
+                    a.set_rule_presenter_can_pass(v);
+                }
+            }
+            SESSION.with(|ss| *ss.borrow_mut() = (s.clone(), me.into()));
             render_turn(a);
             return render_people(a);
         }
@@ -712,6 +734,41 @@ fn on_event(a: &App, m: serde_json::Value) {
 /// web/stream.js PRIORITIES, in the ComboBox order; saved by name, balanced when unknown.
 const PRIORITIES: [&str; 3] = ["quality", "balanced", "fps"];
 const CODECS: [&str; 5] = ["h264", "h265", "av1", "vp9", "vp8"];
+const LATENCIES: [(&str, &str); 4] = [
+    ("auto", "Automático (recomendado)"),
+    ("80", "80 ms"),
+    ("150", "150 ms"),
+    ("300", "300 ms"),
+];
+
+fn next_latency(i: usize) -> usize {
+    (i + 1) % LATENCIES.len()
+}
+
+fn filter_sources(all: &[(Src, String)], cat: i32) -> Vec<(Src, String)> {
+    all.iter()
+        .filter(|(s, _)| if cat == 0 { matches!(s, Src::Monitor(_)) } else { matches!(s, Src::Window(_)) })
+        .cloned()
+        .collect()
+}
+
+fn parse_upload(s: &str) -> Option<u32> {
+    let v: f64 = s.trim().replace(',', ".").parse().ok()?;
+    (v.is_finite() && v > 0.0).then(|| v.clamp(1.0, 1000.0).round() as u32)
+}
+
+fn save_upload(m: u32) {
+    let path = upload_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::write(&path, m.to_string());
+}
+
+fn apply_sources(a: &App, list: &[(Src, String)]) {
+    let names: Vec<slint::SharedString> = list.iter().map(|(_, n)| n.into()).collect();
+    let items: Vec<SourceItem> = names.iter().map(|n| SourceItem { name: n.clone(), ..Default::default() }).collect();
+    a.set_source_items(std::rc::Rc::new(slint::VecModel::from(items)).into());
+    a.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
+}
 
 fn codec_path() -> std::path::PathBuf {
     audio_off_path().with_file_name("native-codec.txt")
@@ -747,15 +804,14 @@ fn measure_upload(server: String, app: slint::Weak<App>) {
         };
         let r = crate::speedtest::measure(&server, progress);
         if let Ok((m, _)) = r {
-            let path = upload_path();
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let _ = std::fs::write(&path, m.to_string());
+            save_upload(m);
         }
         let _ = app.upgrade_in_event_loop(move |a| {
             a.set_measuring(false);
             match r {
                 Ok((m, over)) => {
                     a.set_measured(true);
+                    a.set_upload_input(m.to_string().into());
                     a.set_upload_text(if over { format!("Medido agora: mais de {} Mbps", crate::speedtest::MAX_MBPS) } else { format!("Medido agora: {m} Mbps") }.into());
                 }
                 Err(e) => a.set_upload_text(e.into()),
@@ -769,13 +825,13 @@ fn priority_index(saved: &str) -> i32 {
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
     let mut a = vec!["--server".to_string(), server.into(), "--name".into(), name.into(), "--audio".into(), audio.into(), "--exit-on-stdin-eof".into()];
     a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
-    a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into()]);
+    a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into(), "--latency".into(), latency.into()]);
     a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(src.args());
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
@@ -835,19 +891,21 @@ pub fn run(args: &Args) {
     };
     eprintln!("ui: renderizador {mode:?}");
 
-    let list = sources();
-    let mut list: Vec<(Src, String)> = list;
+    let mut all_sources = sources();
     if let Some(h) = args.window {
-        if !list.iter().any(|(s, _)| *s == Src::Window(h)) {
-            list.push((Src::Window(h), format!("Janela {h}")));
+        if !all_sources.iter().any(|(s, _)| *s == Src::Window(h)) {
+            all_sources.push((Src::Window(h), format!("Janela {h}")));
         }
     }
+    let init_cat = if args.window.is_some() { 1 } else { 0 };
+    let filtered = filter_sources(&all_sources, init_cat);
     let first = match (args.window, args.monitor) {
-        (Some(h), _) => list.iter().position(|(s, _)| *s == Src::Window(h)).unwrap_or(0),
-        (None, Some(m)) => list.iter().position(|(s, _)| *s == Src::Monitor(m)).unwrap_or(0),
+        (Some(h), _) => filtered.iter().position(|(s, _)| *s == Src::Window(h)).unwrap_or(0),
+        (None, Some(m)) => filtered.iter().position(|(s, _)| *s == Src::Monitor(m)).unwrap_or(0),
         _ => 0,
     };
     let app = App::new().unwrap();
+    app.set_app_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
     restore_placement(&app);
     {
         let weak = app.as_weak();
@@ -858,30 +916,39 @@ pub fn run(args: &Args) {
             slint::CloseRequestResponse::HideWindow
         });
     }
-    let names: Vec<slint::SharedString> = list.iter().map(|(_, n)| n.into()).collect();
-    let items: Vec<SourceItem> = names.iter().map(|n| SourceItem { name: n.clone(), ..Default::default() }).collect();
-    app.set_source_items(std::rc::Rc::new(slint::VecModel::from(items)).into());
-    app.set_sources(std::rc::Rc::new(slint::VecModel::from(names)).into());
+    app.set_monitor_count(all_sources.iter().filter(|(s, _)| matches!(s, Src::Monitor(_))).count() as i32);
+    app.set_window_count(all_sources.iter().filter(|(s, _)| matches!(s, Src::Window(_))).count() as i32);
+    app.set_source_category(init_cat);
+    apply_sources(&app, &filtered);
     app.set_source_index(first as i32);
     app.set_name(args.name.clone().into());
     if args.bench.is_some() {
         app.set_screen("sessao".into()); // the bench measures the preview
     }
-    // Output list re-read every 3 s so a device plugged in later shows up; selection kept by id.
+    // Output and input lists re-read every 3 s so a device plugged in later shows up; selection kept by id.
     let set_outs = {
         let app = app.as_weak();
         move || {
             let Some(app) = app.upgrade() else { return };
             let outs = crate::voice::outputs();
             let ids: Vec<String> = outs.iter().map(|(id, _)| id.clone()).collect();
-            if OUTS.with(|o| *o.borrow() == ids) && app.get_outputs().row_count() > 0 {
-                return;
+            if OUTS.with(|o| *o.borrow() != ids) || app.get_outputs().row_count() == 0 {
+                let cur = OUTS.with(|o| o.borrow().get((app.get_output_index() - 1).max(-1) as usize).cloned());
+                let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
+                app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
+                app.set_output_index(cur.and_then(|c| ids.iter().position(|i| *i == c)).map_or(0, |i| i as i32 + 1));
+                OUTS.with(|o| *o.borrow_mut() = ids);
             }
-            let cur = OUTS.with(|o| o.borrow().get((app.get_output_index() - 1).max(-1) as usize).cloned());
-            let names: Vec<slint::SharedString> = std::iter::once("Padrão do sistema".into()).chain(outs.iter().map(|(_, n)| n.into())).collect();
-            app.set_outputs(std::rc::Rc::new(slint::VecModel::from(names)).into());
-            app.set_output_index(cur.and_then(|c| ids.iter().position(|i| *i == c)).map_or(0, |i| i as i32 + 1));
-            OUTS.with(|o| *o.borrow_mut() = ids);
+            let ins: Vec<(String, String)> = std::iter::once((String::new(), "Padrão".to_string())).chain(crate::voice::inputs()).collect();
+            let cur_mic = MIC_ID.with(|id| id.borrow().clone());
+            let label = ins.iter().find(|(id, _)| *id == cur_mic).map(|(_, n)| n.as_str()).unwrap_or_else(|| {
+                MIC_ID.with(|id| id.borrow_mut().clear());
+                "Padrão"
+            });
+            if app.get_mic_device().as_str() != label {
+                app.set_mic_device(label.into());
+            }
+            MICS.with(|m| *m.borrow_mut() = ins);
         }
     };
     set_outs();
@@ -908,9 +975,10 @@ pub fn run(args: &Args) {
         let (tx, app, frames) = (tx.clone(), app.as_weak(), frames.clone());
         std::thread::spawn(move || worker(rx, tx, d11, c11, target, app, frames));
     }
+    let filtered_sources = std::rc::Rc::new(std::cell::RefCell::new(filtered));
     let src_of = {
-        let list = list.clone();
-        move |i: i32| list.get(i.max(0) as usize).map(|(s, _)| *s)
+        let filtered_sources = filtered_sources.clone();
+        move |i: i32| filtered_sources.borrow().get(i.max(0) as usize).map(|(s, _)| *s)
     };
     if let Some(s) = src_of(first as i32) {
         let _ = tx.send(Msg::Source(s));
@@ -965,6 +1033,7 @@ pub fn run(args: &Args) {
     // First time on this machine: measure instead of guessing (web/app.js uploadMeasured).
     match load_upload() {
         Some(m) => {
+            app.set_upload_input(m.to_string().into());
             app.set_measured(true);
             app.set_upload_text(format!("Medido antes: {m} Mbps").into());
         }
@@ -974,6 +1043,11 @@ pub fn run(args: &Args) {
         let (server, weak) = (args.server.clone(), app.as_weak());
         app.on_measure(move || measure_upload(server.clone(), weak.clone()));
     }
+    app.on_upload_edited(|t| {
+        if let Some(v) = parse_upload(&t) {
+            save_upload(v);
+        }
+    });
     let saved = std::fs::read_to_string(codec_path()).unwrap_or_default();
     app.set_codec_index(CODECS.iter().position(|c| *c == saved.trim()).unwrap_or(0) as i32);
     app.on_codec_changed(|i| {
@@ -981,6 +1055,24 @@ pub fn run(args: &Args) {
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         let _ = std::fs::write(&path, CODECS[i.clamp(0, 4) as usize]);
     });
+    let latency_idx = std::rc::Rc::new(std::cell::Cell::new(
+        LATENCIES.iter().position(|(v, _)| *v == args.latency).unwrap_or(0),
+    ));
+    app.set_latency_label(LATENCIES[latency_idx.get()].1.into());
+    {
+        let (latency_idx, child, weak) = (latency_idx.clone(), child.clone(), app.as_weak());
+        app.on_pick_latency(move || {
+            let next = next_latency(latency_idx.get());
+            latency_idx.set(next);
+            let (val, label) = LATENCIES[next];
+            if let Some(a) = weak.upgrade() {
+                a.set_latency_label(label.into());
+            }
+            if let Some(c) = child.borrow_mut().as_mut() {
+                cmd(c, json!({"cmd": "setLatency", "latency": val}));
+            }
+        });
+    }
     app.set_priority_index(priority_index(&std::fs::read_to_string(priority_path()).unwrap_or_default()));
     {
         let child = child.clone();
@@ -991,6 +1083,22 @@ pub fn run(args: &Args) {
             let _ = std::fs::write(&path, p);
             if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
                 let _ = writeln!(stdin, "{}", json!({"cmd": "priority", "value": p}));
+            }
+        });
+    }
+    {
+        let (tx, src_of, filtered_sources, on_monitor, weak) = (tx.clone(), src_of.clone(), filtered_sources.clone(), on_monitor.clone(), app.as_weak());
+        app.on_source_category_changed(move |cat| {
+            let next = filter_sources(&all_sources, cat);
+            *filtered_sources.borrow_mut() = next;
+            if let Some(a) = weak.upgrade() {
+                apply_sources(&a, &filtered_sources.borrow());
+                a.set_source_index(0);
+                if let Some(s) = src_of(0) {
+                    let _ = tx.send(Msg::Source(s));
+                    on_monitor.store(matches!(s, Src::Monitor(_)), Ordering::Relaxed);
+                    a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
+                }
             }
         });
     }
@@ -1014,7 +1122,15 @@ pub fn run(args: &Args) {
         });
     }
     {
-        let (child, weak, server, audio, off) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone());
+        let child = child.clone();
+        app.on_stream_audio_toggled(move |on| {
+            if let Some(c) = child.borrow_mut().as_mut() {
+                cmd(c, json!({"cmd": "streamAudio", "on": on}));
+            }
+        });
+    }
+    {
+        let (child, weak, server, audio, off, latency_idx) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone());
         app.on_toggle(move || {
             let a = weak.upgrade().unwrap();
             if let Some(mut c) = child.borrow_mut().take() {
@@ -1027,7 +1143,9 @@ pub fn run(args: &Args) {
                 return;
             }
             let Some(src) = src_of(a.get_source_index()) else { return };
-            match start(&server, &audio, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], weak.clone()) {
+            let audio_arg = if a.get_stream_audio() { audio.as_str() } else { "off" };
+            let lat = LATENCIES[latency_idx.get()].0;
+            match start(&server, audio_arg, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.borrow_mut() = Some(c);
@@ -1043,6 +1161,37 @@ pub fn run(args: &Args) {
         let (child, weak) = (child.clone(), app.as_weak());
         app.on_voice_changed(move || {
             if let (Some(c), Some(a)) = (child.borrow_mut().as_mut(), weak.upgrade()) {
+                voice_cmd(c, &a);
+            }
+        });
+    }
+    {
+        let (child, weak) = (child.clone(), app.as_weak());
+        app.on_pick_mic(move || {
+            let Some(a) = weak.upgrade() else { return };
+            let label = MICS.with(|m| {
+                let list = m.borrow();
+                if list.is_empty() {
+                    return "Padrão".to_string();
+                }
+                let cur = MIC_ID.with(|id| id.borrow().clone());
+                let idx = list.iter().position(|(id, _)| *id == cur).unwrap_or(0);
+                let (next_id, next_label) = &list[(idx + 1) % list.len()];
+                MIC_ID.with(|id| *id.borrow_mut() = next_id.clone());
+                next_label.clone()
+            });
+            a.set_mic_device(label.into());
+            if let Some(c) = child.borrow_mut().as_mut() {
+                voice_cmd(c, &a);
+            }
+        });
+    }
+    {
+        let (child, weak) = (child.clone(), app.as_weak());
+        app.on_mic_gain_changed(move |v| {
+            let Some(a) = weak.upgrade() else { return };
+            a.set_mic_gain(v);
+            if let Some(c) = child.borrow_mut().as_mut() {
                 voice_cmd(c, &a);
             }
         });
@@ -1065,12 +1214,53 @@ pub fn run(args: &Args) {
                 let _ = c.wait();
             }
             let exe = std::env::current_exe().unwrap_or_else(|_| "native.exe".into());
-            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim()]).stdin(std::process::Stdio::null()).spawn() {
-                Ok(c) => {
+            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim()]).stdin(std::process::Stdio::piped()).spawn() {
+                Ok(mut c) => {
+                    cmd(&mut c, json!({"cmd": "streamAudio", "volume": a.get_stream_volume() / 100.0, "muted": a.get_stream_muted()}));
                     *viewer.borrow_mut() = Some(c);
                     a.set_status(format!("Abrindo a sessão {code} numa janela própria…").into());
                 }
                 Err(e) => a.set_status(format!("Não deu para assistir: {e}").into()),
+            }
+        });
+    }
+    {
+        let (viewer, weak) = (viewer.clone(), app.as_weak());
+        app.on_stream_volume_changed(move |v| {
+            if let (Some(c), Some(a)) = (viewer.borrow_mut().as_mut(), weak.upgrade()) {
+                cmd(c, json!({"cmd": "streamAudio", "volume": v / 100.0, "muted": a.get_stream_muted()}));
+            }
+        });
+    }
+    {
+        let (viewer, weak) = (viewer.clone(), app.as_weak());
+        app.on_stream_mute_toggled(move |m| {
+            if let (Some(c), Some(a)) = (viewer.borrow_mut().as_mut(), weak.upgrade()) {
+                cmd(c, json!({"cmd": "streamAudio", "volume": a.get_stream_volume() / 100.0, "muted": m}));
+            }
+        });
+    }
+    {
+        let (child, viewer) = (child.clone(), viewer.clone());
+        app.on_rule_toggled(move |k, v| {
+            let mut patch = serde_json::Map::new();
+            patch.insert(k.to_string(), json!(v));
+            let payload = json!({"cmd": "settings", "patch": patch});
+            if let Some(c) = child.borrow_mut().as_mut() {
+                cmd(c, payload);
+            } else if let Some(c) = viewer.borrow_mut().as_mut() {
+                cmd(c, payload);
+            }
+        });
+    }
+    {
+        let (child, viewer) = (child.clone(), viewer.clone());
+        app.on_end_all(move || {
+            let payload = json!({"cmd": "end"});
+            if let Some(c) = child.borrow_mut().as_mut() {
+                cmd(c, payload);
+            } else if let Some(c) = viewer.borrow_mut().as_mut() {
+                cmd(c, payload);
             }
         });
     }
@@ -1295,5 +1485,37 @@ mod tests {
     fn render_parse() {
         assert_eq!(Render::parse("skia"), Some(Render::Skia));
         assert_eq!(Render::parse("gl"), None);
+    }
+
+    #[test]
+    fn filter_sources_by_category() {
+        let all = vec![
+            (Src::Monitor(0), "Tela 1".into()),
+            (Src::Monitor(1), "Tela 2".into()),
+            (Src::Window(10), "Janela: A".into()),
+        ];
+        assert_eq!(filter_sources(&all, 0).len(), 2);
+        assert_eq!(filter_sources(&all, 1), vec![(Src::Window(10), "Janela: A".into())]);
+    }
+
+    #[test]
+    fn parse_upload_accepts_comma_and_clamps() {
+        assert_eq!(parse_upload("20"), Some(20));
+        assert_eq!(parse_upload(" 20,6 "), Some(21));
+        assert_eq!(parse_upload("0.2"), Some(1));
+        assert_eq!(parse_upload("5000"), Some(1000));
+        assert_eq!(parse_upload("0"), None);
+        assert_eq!(parse_upload("-5"), None);
+        assert_eq!(parse_upload("NaN"), None);
+        assert_eq!(parse_upload("abc"), None);
+    }
+
+    #[test]
+    fn latency_cycles_all_options() {
+        assert_eq!(next_latency(0), 1);
+        assert_eq!(next_latency(1), 2);
+        assert_eq!(next_latency(2), 3);
+        assert_eq!(next_latency(3), 0);
+        assert_eq!(LATENCIES.map(|(v, _)| v), ["auto", "80", "150", "300"]);
     }
 }

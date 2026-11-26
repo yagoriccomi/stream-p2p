@@ -58,6 +58,9 @@ ative-device.txt`). Migrar o `device` do Tauri: fatia 12 |
 
 **Antes de fechar a fatia:** as evidências estão em branches empilhadas e ainda não juntadas. Conferir de novo depois do merge, porque itens como o 34 (mic na bandeja × voz da 6a) só fecham juntos.
 
-## Controles só da web, visíveis no app e ainda sem ação (pixel, 2026-11-21)
+## Controles só da web, visíveis no app e ainda sem ação (resolvido na fatia 19)
 
-A tela nativa copia a web pixel a pixel, então mostra controles que o app antigo não tinha. Estes callbacks existem no Slint mas não fazem nada ainda: `stream-volume-changed`, `stream-mute-toggled`, `pick-mic`, `mic-gain-changed`, `rule-toggled`, `end-all`, `pick-latency`, `app-check`, `category-changed`, `upload-edited`, `audio-toggled` (2×), `download-app`. Ligar cada um ou esconder antes de entregar.
+Todos os 14 controles pendentes da tela pixel a pixel foram resolvidos na fatia 19:
+
+- **Ocultos no `App`** (2): `download-app` (`HomeScreen` com `show-download: false`) e `app-check` (`SettingsDrawer` com `show-app-check: false`, versão exibida via `app-version`).
+- **Ligados ponta a ponta** (12): `stream-volume-changed`, `stream-mute-toggled` (stdin `streamAudio` no viewer), `pick-mic`, `mic-gain-changed` (`voice::inputs()` + `micDev`/`micGain` em `voice_cmd`), `rule-toggled` (`settings` no presenter/viewer + sync de `is-owner`/`rule-*`), `end-all` (`end` no presenter/viewer), `audio-toggled` (2×: antes via `--audio off` e ao vivo via `streamAudio`), `category-changed` (filtro Monitor/Janela com `monitor-count`/`window-count`), `upload-edited` (parse/clamp/persistência + sync de `upload-input`) e `pick-latency` (ciclo `auto`/`80`/`150`/`300`, `--latency` e `setLatency`).
