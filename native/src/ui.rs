@@ -239,6 +239,7 @@ enum Target {
 enum Msg {
     Frame,
     Source(Src),
+    Stop,
     Hwnd(isize),
 }
 
@@ -347,6 +348,10 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
                         let _ = app.upgrade_in_event_loop(move |a| a.set_status(msg.into()));
                     }
                 }
+            }
+            Msg::Stop => {
+                cap = None;
+                ovs.clear();
             }
             Msg::Hwnd(h) => {
                 if let Target::Swapchain(sc) = &mut target {
@@ -825,7 +830,7 @@ fn priority_index(saved: &str) -> i32 {
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
@@ -856,6 +861,7 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
 {n}", a.get_status()).into()));
             }
         }
+        let _ = preview.send(Msg::Stop); // child gone: the preview capture goes with it
         let _ = app.upgrade_in_event_loop(|a| {
             if a.get_live() || a.get_starting() {
                 a.set_live(false);
@@ -980,9 +986,7 @@ pub fn run(args: &Args) {
         let filtered_sources = filtered_sources.clone();
         move |i: i32| filtered_sources.borrow().get(i.max(0) as usize).map(|(s, _)| *s)
     };
-    if let Some(s) = src_of(first as i32) {
-        let _ = tx.send(Msg::Source(s));
-    }
+    // Preview capture starts only with the stream (toggle), never on the picker.
     let child: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
 
     // "Áudio da tela inteira": apps with sound or mic now, polled every 2 s while a monitor is
@@ -1087,7 +1091,7 @@ pub fn run(args: &Args) {
         });
     }
     {
-        let (tx, src_of, filtered_sources, on_monitor, weak) = (tx.clone(), src_of.clone(), filtered_sources.clone(), on_monitor.clone(), app.as_weak());
+        let (src_of, filtered_sources, on_monitor, weak) = (src_of.clone(), filtered_sources.clone(), on_monitor.clone(), app.as_weak());
         app.on_source_category_changed(move |cat| {
             let next = filter_sources(&all_sources, cat);
             *filtered_sources.borrow_mut() = next;
@@ -1095,7 +1099,6 @@ pub fn run(args: &Args) {
                 apply_sources(&a, &filtered_sources.borrow());
                 a.set_source_index(0);
                 if let Some(s) = src_of(0) {
-                    let _ = tx.send(Msg::Source(s));
                     on_monitor.store(matches!(s, Src::Monitor(_)), Ordering::Relaxed);
                     a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
                 }
@@ -1106,13 +1109,13 @@ pub fn run(args: &Args) {
         let (tx, src_of, child, weak) = (tx.clone(), src_of.clone(), child.clone(), app.as_weak());
         app.on_source_changed(move |i| {
             let Some(s) = src_of(i) else { return };
-            let _ = tx.send(Msg::Source(s));
             on_monitor.store(matches!(s, Src::Monitor(_)), Ordering::Relaxed);
             if let Some(a) = weak.upgrade() {
                 a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
             }
             // Live: the child swaps its capture, same session and viewers (web's "Trocar fonte").
             if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+                let _ = tx.send(Msg::Source(s));
                 if writeln!(stdin, "{}", s.cmd()).is_ok() {
                     if let Some(a) = weak.upgrade() {
                         a.set_status("Fonte trocada. A transmissão continua.".into());
@@ -1130,10 +1133,11 @@ pub fn run(args: &Args) {
         });
     }
     {
-        let (child, weak, server, audio, off, latency_idx) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone());
+        let (child, weak, server, audio, off, latency_idx, tx) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone(), tx.clone());
         app.on_toggle(move || {
             let a = weak.upgrade().unwrap();
             if let Some(mut c) = child.borrow_mut().take() {
+                let _ = tx.send(Msg::Stop);
                 let _ = c.kill();
                 let _ = c.wait();
                 a.set_live(false);
@@ -1145,10 +1149,11 @@ pub fn run(args: &Args) {
             let Some(src) = src_of(a.get_source_index()) else { return };
             let audio_arg = if a.get_stream_audio() { audio.as_str() } else { "off" };
             let lat = LATENCIES[latency_idx.get()].0;
-            match start(&server, audio_arg, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone()) {
+            match start(&server, audio_arg, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.borrow_mut() = Some(c);
+                    let _ = tx.send(Msg::Source(src));
                     a.set_starting(true);
                     a.set_status("Criando a sessão no servidor…".into());
                 }
@@ -1349,11 +1354,16 @@ pub fn run(args: &Args) {
             let s = a.window().scale_factor();
             let (x, y) = ((a.get_preview_x() * s).round() as i32 + 1, (a.get_preview_y() * s).round() as i32 + 1);
             let (w, hh) = ((PW as f32 * s).round() as i32 - 2, (PH as f32 * s).round() as i32 - 2);
-            let r = RECT { left: x, top: y, right: w, bottom: hh };
+            // Child HWND sits above Slint: only show it where the preview belongs (own stream in session).
+            let on = a.get_screen() == "sessao" && a.get_presenting();
+            let r = if on { RECT { left: x, top: y, right: w, bottom: hh } } else { RECT::default() };
             if r != last {
                 last = r;
                 unsafe {
-                    let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = ShowWindow(h, if on { SW_SHOWNA } else { SW_HIDE });
+                    if on {
+                        let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
                 }
             }
         });
