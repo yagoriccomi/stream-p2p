@@ -367,6 +367,7 @@ export component SettingsDrawer inherits Drawer {
     in property <[string]> encoder-lines: ["Ao transmitir, aqui aparece se o vídeo é codificado na", "placa de vídeo ou no processador."];
     in property <[string]> latency-now-lines: ["Durante uma transmissão, aqui aparece o atraso", "recomendado para a rede de quem está assistindo."];
     in property <bool> show-app; // seção Atualizar: só no app
+    in property <bool> show-app-check: true;
     in property <string> app-version;
     in property <[string]> app-status-lines;
     in property <[string]> support: [
@@ -421,7 +422,7 @@ export component SettingsDrawer inherits Drawer {
     if root.show-app: Section {
         title: "ATUALIZAR";
         Lines { lines: [root.app-version]; }
-        HorizontalLayout { alignment: start; Button { text: "Buscar"; clicked => { root.app-check(); } } }
+        if root.show-app-check: HorizontalLayout { alignment: start; Button { text: "Buscar"; clicked => { root.app-check(); } } }
         Lines { lines: root.app-status-lines; }
     }
     Section {
