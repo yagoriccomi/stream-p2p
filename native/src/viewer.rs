@@ -15,7 +15,7 @@
 //! and those children go back to the intact stream.
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -302,8 +302,16 @@ impl Screen {
     }
 }
 
+/// Applies stream volume gain (0.0..=4.0, or 0.0 when muted) to PCM samples, clamped to -1.0..=1.0.
+pub fn apply_stream_gain(samples: &mut [f32], gain: f32, muted: bool) {
+    let g = if muted { 0.0 } else { gain.clamp(0.0, 4.0) };
+    for s in samples.iter_mut() {
+        *s = (*s * g).clamp(-1.0, 1.0);
+    }
+}
+
 /// WASAPI render of the decoded PCM (48 kHz stereo f32); `lat` = what is queued, in µs.
-fn play(rx: Receiver<Vec<f32>>, lat: Arc<AtomicU64>) -> std::result::Result<(), String> {
+fn play(rx: Receiver<Vec<f32>>, lat: Arc<AtomicU64>, gain: Arc<AtomicU32>, muted: Arc<AtomicBool>) -> std::result::Result<(), String> {
     let err = |e: wasapi::WasapiError| e.to_string();
     wasapi::initialize_mta().ok().map_err(|e| e.to_string())?;
     let device = DeviceEnumerator::new().map_err(err)?.get_default_device(&Direction::Render).map_err(err)?;
@@ -330,7 +338,9 @@ fn play(rx: Receiver<Vec<f32>>, lat: Arc<AtomicU64>) -> std::result::Result<(), 
         let pad = client.get_current_padding().map_err(err)? as usize;
         let room = ((DEVICE_FILL_S * crate::audio::RATE as f64) as usize).saturating_sub(pad);
         let n = (client.get_available_space_in_frames().map_err(err)? as usize).min(q.len() / 2).min(room);
-        let bytes: Vec<u8> = q.drain(..n * 2).flat_map(f32::to_le_bytes).collect();
+        let mut samples: Vec<f32> = q.drain(..n * 2).collect();
+        apply_stream_gain(&mut samples, f32::from_bits(gain.load(Ordering::Relaxed)), muted.load(Ordering::Relaxed));
+        let bytes: Vec<u8> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
         render.write_to_device(n, &bytes, None).map_err(err)?;
         let pad = pad + n;
         lat.store(((q.len() / 2 + pad) as f64 * 1e6 / crate::audio::RATE as f64) as u64, Ordering::Relaxed);
@@ -472,9 +482,11 @@ pub fn run(server: &str, code: &str, name: &str) {
     });
     let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>();
     let dev_lat = Arc::new(AtomicU64::new(0));
-    let lat2 = dev_lat.clone();
+    let stream_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+    let stream_muted = Arc::new(AtomicBool::new(false));
+    let (lat2, gain2, muted2) = (dev_lat.clone(), stream_gain.clone(), stream_muted.clone());
     std::thread::spawn(move || {
-        if let Err(e) = play(pcm_rx, lat2) {
+        if let Err(e) = play(pcm_rx, lat2, gain2, muted2) {
             eprintln!("aviso: sem áudio ({e})");
         }
     });
@@ -1115,6 +1127,20 @@ pub fn run(server: &str, code: &str, name: &str) {
 
         // ── stats ──
         while let Ok(c) = cmd_rx.try_recv() {
+            if c["cmd"] == "streamAudio" {
+                if let Some(v) = c["volume"].as_f64() {
+                    stream_gain.store((v.clamp(0.0, 4.0) as f32).to_bits(), Ordering::Relaxed);
+                }
+                if let Some(m) = c["muted"].as_bool() {
+                    stream_muted.store(m, Ordering::Relaxed);
+                }
+            }
+            if c["cmd"] == "settings" && c["patch"].is_object() {
+                signaling.send(json!({"type": "settings", "patch": c["patch"]}));
+            }
+            if c["cmd"] == "end" {
+                signaling.send(json!({"type": "end"}));
+            }
             if c["cmd"] == "cap" {
                 cap_kbps = c["kbps"].as_f64().unwrap_or(0.0);
                 eprintln!("teste: entrada limitada a {cap_kbps} kbps");
@@ -1235,6 +1261,32 @@ mod tests {
         assert_eq!(slew(0.0, -0.010), 0.0);
         assert_eq!(slew(0.1, -0.010), 0.099);
         assert_eq!(slew(0.5, 1.0), 0.5);
+    }
+
+    #[test]
+    fn stream_gain_scales_clamps_and_mutes() {
+        let mut s = [0.25, -0.5, 0.5];
+        apply_stream_gain(&mut s, 0.0, false);
+        assert_eq!(s, [0.0, 0.0, 0.0]);
+
+        let mut s = [0.25, -0.5, 0.5];
+        apply_stream_gain(&mut s, 1.0, false);
+        assert_eq!(s, [0.25, -0.5, 0.5]);
+
+        let mut s = [0.2, -0.5, 0.5];
+        apply_stream_gain(&mut s, 4.0, false);
+        assert!((s[0] - 0.8).abs() < 1e-6);
+        assert_eq!(s[1], -1.0);
+        assert_eq!(s[2], 1.0);
+
+        let mut s = [0.1, -0.3];
+        apply_stream_gain(&mut s, 10.0, false);
+        assert!((s[0] - 0.4).abs() < 1e-6);
+        assert_eq!(s[1], -1.0);
+
+        let mut s = [0.25, -0.5];
+        apply_stream_gain(&mut s, 2.0, true);
+        assert_eq!(s, [0.0, 0.0]);
     }
 
     #[test]

@@ -96,12 +96,13 @@ pub struct Args {
     voice: String,
     voice_aec: bool,
     watch: Option<String>,
+    latency: String,
 }
 
-pub const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--exclude app1,app2] [--priority quality|balanced|fps] [--no-bwe] [--voice mic|tone|off] [--voice-aec on|off]";
+pub const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--exclude app1,app2] [--priority quality|balanced|fps] [--no-bwe] [--voice mic|tone|off] [--voice-aec on|off] [--latency auto|80|150|300]";
 
 pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: true, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, voice: "mic".into(), voice_aec: true, watch: None };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: true, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, voice: "mic".into(), voice_aec: true, watch: None, latency: "auto".into() };
     if let Ok(v) = std::env::var("SP2P_CODEC") {
         a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
     }
@@ -142,6 +143,7 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> 
             }
             "--no-bwe" => a.bwe = false,
             "--upload" => a.upload_mbps = val()?.parse().ok().filter(|&m: &f64| m > 0.0).ok_or("--upload: Mbps > 0")?,
+            "--latency" => a.latency = val()?,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("argumento desconhecido: {k}\n{USAGE}")),
         }
@@ -154,6 +156,9 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> 
     }
     if !["system", "tone", "off"].contains(&a.audio.as_str()) {
         return Err(format!("--audio inválido: {}", a.audio));
+    }
+    if !["auto", "80", "150", "300"].contains(&a.latency.as_str()) {
+        return Err(format!("--latency inválido: {}", a.latency));
     }
     ws::ws_url(&a.server)?;
     Ok(a)
@@ -491,7 +496,13 @@ fn main() {
     let mut me = String::new();
     let mut code: Option<String> = None;
     let mut start_sent = false;
-    let start_msg = |src: &str| json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": src, "latency": "auto"});
+    let latency_json = match args.latency.as_str() {
+        "80" => json!(80),
+        "150" => json!(150),
+        "300" => json!(300),
+        _ => json!("auto"),
+    };
+    let start_msg = |src: &str| json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": src, "latency": latency_json});
     // Paused (web video.setPaused): black frames on the same track, no renegotiation.
     let mut paused = false;
     let black_tex = |w: u32, h: u32| {
@@ -704,6 +715,29 @@ fn main() {
                     paused = v["paused"].as_bool().unwrap_or(!paused);
                     want_key = true; // viewers see the change at once
                     signaling.send(json!({"type": "streamState", "paused": paused}));
+                }
+                "settings" => {
+                    if v["patch"].is_object() {
+                        signaling.send(json!({"type": "settings", "patch": v["patch"]}));
+                    }
+                }
+                "end" => signaling.send(json!({"type": "end"})),
+                "setLatency" => {
+                    let lat = match &v["latency"] {
+                        Value::String(s) if s == "auto" => Some(json!("auto")),
+                        Value::String(s) if matches!(s.as_str(), "80" | "150" | "300") => Some(json!(s.parse::<u64>().unwrap())),
+                        Value::Number(n) if matches!(n.as_u64(), Some(80 | 150 | 300)) => Some(json!(n)),
+                        _ => None,
+                    };
+                    if let Some(lat) = lat {
+                        signaling.send(json!({"type": "setLatency", "latency": lat}));
+                    }
+                }
+                "streamAudio" => {
+                    if let Some(on) = v["on"].as_bool() {
+                        audio.set_enabled(on);
+                        signaling.send(json!({"type": "streamState", "audio": on}));
+                    }
                 }
                 "voice" => {
                     let was = vc.mic;
@@ -1192,6 +1226,11 @@ mod tests {
         assert_eq!((u.ui, u.render, u.window), (true, ui::Render::Swapchain, Some(1234)));
         assert!(args(&["--server", "http://x", "--render", "gdi"]).is_err());
         assert_eq!(args(&["--server", "http://x", "--exclude", "Discord, WhatsApp,"]).unwrap().exclude, Some(vec!["Discord".into(), "WhatsApp".into()]));
+        assert_eq!(args(&["--server", "http://x"]).unwrap().latency, "auto");
+        for v in ["auto", "80", "150", "300"] {
+            assert_eq!(args(&["--server", "http://x", "--latency", v]).unwrap().latency, v);
+        }
+        assert!(args(&["--server", "http://x", "--latency", "999"]).is_err());
     }
 
     /// Tests that set process-wide env vars run one at a time.

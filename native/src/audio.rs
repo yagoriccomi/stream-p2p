@@ -137,6 +137,20 @@ impl Audio {
             _ => {}
         }
     }
+
+    pub fn set_enabled(&mut self, on: bool) {
+        if !on {
+            self.retry = None;
+            self.queue.clear();
+            if matches!(self.src, Source::System(_)) {
+                crate::sysaudio::stop();
+            }
+            self.src = Source::Off;
+        } else if matches!(self.src, Source::Off) {
+            self.retry = None;
+            self.src = system(self.window, self.exclude.clone());
+        }
+    }
 }
 
 fn system(window: Option<isize>, exclude: Option<Vec<String>>) -> Source {
@@ -217,5 +231,23 @@ mod tests {
         super::FAIL.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(a.source(), "retrying");
         assert!(!a.next().is_empty(), "silence still encodes");
+    }
+
+    #[test]
+    fn set_enabled_toggles_without_panic() {
+        let _turn = SYSTEM.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = super::Audio::new("off", None, None);
+        assert_eq!(a.source(), "off");
+        a.set_enabled(false);
+        assert_eq!(a.source(), "off");
+        // Graceful fallback when system audio fails.
+        super::FAIL.store(true, std::sync::atomic::Ordering::Relaxed);
+        a.set_enabled(true);
+        super::FAIL.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(a.source(), "off");
+        // Enable then disable again without panic.
+        a.set_enabled(true);
+        a.set_enabled(false);
+        assert_eq!(a.source(), "off");
     }
 }
