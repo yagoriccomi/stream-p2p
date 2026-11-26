@@ -42,6 +42,13 @@ pub fn sending(mic: bool, ptt: bool, ptt_down: bool) -> bool {
     mic && (!ptt || ptt_down)
 }
 
+/// Applies microphone gain (0.0..=2.0) to mono PCM samples, clamping to -1.0..=1.0.
+fn apply_mic_gain(samples: &mut [f32], gain: f32) {
+    for s in samples.iter_mut() {
+        *s = (*s * gain).clamp(-1.0, 1.0);
+    }
+}
+
 /// One remote voice waiting to be played.
 #[derive(Default)]
 struct Queue {
@@ -141,6 +148,11 @@ pub struct Voice {
     mix: Arc<Mutex<Mix>>,
     volumes: HashMap<String, f32>,
     stop: Arc<AtomicBool>,
+    mic_thread: Option<std::thread::JoinHandle<()>>,
+    want_mic: bool,
+    aec_want: bool,
+    mic_dev: String,
+    mic_gain: f32,
     /// Output device id ("" = Windows' default communications output) and its render thread's stop.
     out: String,
     out_stop: Arc<AtomicBool>,
@@ -157,46 +169,61 @@ impl Voice {
     pub fn new(kind: &str, aec: bool) -> Voice {
         let stop = Arc::new(AtomicBool::new(false));
         let mix = Arc::new(Mutex::new(Mix { qs: HashMap::new(), deaf: false, master: 1.0 }));
-        let mut aec_on = None;
         let aec_ref = Arc::new(Mutex::new(String::new()));
+        let want_mic = !matches!(kind, "tone" | "off");
         let src = match kind {
             "tone" => MicSrc::Tone(0),
-            "off" => MicSrc::Off,
-            _ => {
-                let (tx, rx) = mpsc::channel();
-                let (ready_tx, ready_rx) = mpsc::channel();
-                let (s, r) = (stop.clone(), aec_ref.clone());
-                std::thread::spawn(move || {
-                    if let Err(e) = mic_thread(tx, aec, r, s, &ready_tx) {
-                        let _ = ready_tx.send(Err(e));
-                    }
-                });
-                match ready_rx.recv_timeout(Duration::from_secs(3)) {
-                    Ok(Ok(on)) => {
-                        aec_on = Some(on);
-                        eprintln!("voz: microfone ligado (AEC/NS do Windows: {})", if on { "sim, referência na saída escolhida" } else if aec { "categoria Communications; controle de AEC indisponível" } else { "desligado (Raw)" });
-                        MicSrc::Mic(rx)
-                    }
-                    Ok(Err(e)) => {
-                        eprintln!("voz: sem microfone ({e}); você só ouve");
-                        MicSrc::Off
-                    }
-                    Err(_) => {
-                        eprintln!("voz: o microfone não respondeu em 3 s; você só ouve");
-                        MicSrc::Off
-                    }
-                }
-            }
+            _ => MicSrc::Off,
         };
         let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).expect("opus");
         enc.set_bitrate(Bitrate::BitsPerSecond(std::num::NonZeroU32::new(KBPS * 1000).unwrap()));
         let mut v = Voice {
             me: String::new(), peers: HashMap::new(), src, mic_q: VecDeque::new(), enc, pkt: vec![0; 1500], samples: 0,
             next: Instant::now(), mic: kind != "off", ptt: false, ptt_down: false, mix, volumes: HashMap::new(), stop,
-            out: String::new(), out_stop: Arc::new(AtomicBool::new(false)), aec_ref, sent: Energy::default(), sent_packets: 0, aec: aec_on,
+            mic_thread: None, want_mic, aec_want: aec, mic_dev: String::new(), mic_gain: 1.0,
+            out: String::new(), out_stop: Arc::new(AtomicBool::new(false)), aec_ref, sent: Energy::default(), sent_packets: 0, aec: None,
         };
+        if want_mic {
+            v.start_mic();
+        }
         v.play();
         v
+    }
+
+    /// (Re)starts the capture thread on `self.mic_dev` ("" = default communications mic).
+    fn start_mic(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.src = MicSrc::Off;
+        self.mic_q.clear();
+        if let Some(h) = self.mic_thread.take() {
+            let _ = h.join();
+        }
+        self.stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (s, r, dev, aec) = (self.stop.clone(), self.aec_ref.clone(), self.mic_dev.clone(), self.aec_want);
+        self.mic_thread = Some(std::thread::spawn(move || {
+            if let Err(e) = mic_thread(tx, aec, r, s, dev, &ready_tx) {
+                let _ = ready_tx.send(Err(e));
+            }
+        }));
+        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(on)) => {
+                self.aec = Some(on);
+                eprintln!("voz: microfone ligado (AEC/NS do Windows: {})", if on { "sim, referência na saída escolhida" } else if aec { "categoria Communications; controle de AEC indisponível" } else { "desligado (Raw)" });
+                self.src = MicSrc::Mic(rx);
+            }
+            Ok(Err(e)) => {
+                self.aec = None;
+                eprintln!("voz: sem microfone ({e}); você só ouve");
+                self.src = MicSrc::Off;
+            }
+            Err(_) => {
+                self.aec = None;
+                eprintln!("voz: o microfone não respondeu em 3 s; você só ouve");
+                self.src = MicSrc::Off;
+            }
+        }
     }
 
     /// (Re)starts the render thread on `self.out`; the old one stops within 100 ms.
@@ -285,12 +312,22 @@ impl Voice {
     }
 
     /// stdin `{"cmd":"voice", "mic"?, "ptt"?, "pttDown"?, "deaf"?, "volume"?: {"id", "v": 0..2},
-    /// "master"?: 0..2, "out"?: device id ("" = default)}`.
+    /// "master"?: 0..2, "out"?: device id ("" = default), "micDev"?: device id ("" = default),
+    /// "micGain"?: 0..2}`.
     pub fn command(&mut self, v: &Value) {
         let b = |k: &str| v[k].as_bool();
         self.mic = b("mic").unwrap_or(self.mic);
         self.ptt = b("ptt").unwrap_or(self.ptt);
         self.ptt_down = b("pttDown").unwrap_or(self.ptt_down);
+        if let Some(g) = v["micGain"].as_f64() {
+            self.mic_gain = g.clamp(0.0, 2.0) as f32;
+        }
+        if let Some(dev) = v["micDev"].as_str().filter(|d| *d != self.mic_dev) {
+            self.mic_dev = dev.to_string();
+            if self.want_mic {
+                self.start_mic();
+            }
+        }
         if let Some(out) = v["out"].as_str().filter(|o| *o != self.out) {
             self.out = out.to_string();
             *self.aec_ref.lock().unwrap() = self.out.clone();
@@ -313,6 +350,7 @@ impl Voice {
             (id.clone(), json!({"connected": p.connected, "packets": p.packets, "recv": p.recv.json()}))
         }).collect();
         json!({"mic": self.mic, "ptt": self.ptt, "pttDown": self.ptt_down, "deaf": self.mix.lock().unwrap().deaf, "master": self.mix.lock().unwrap().master, "out": self.out,
+            "micDev": self.mic_dev, "micGain": self.mic_gain,
             "sending": sending(self.mic, self.ptt, self.ptt_down), "aec": self.aec,
             "sentPackets": self.sent_packets, "sent": self.sent.json(), "peers": peers})
     }
@@ -352,6 +390,7 @@ impl Voice {
             if !sending(self.mic, self.ptt, self.ptt_down) || matches!(self.src, MicSrc::Off) {
                 continue; // gated: nothing leaves, the RTP clock keeps running
             }
+            apply_mic_gain(&mut pcm, self.mic_gain);
             let n = self.enc.encode(&pcm, FRAME, &mut self.pkt).unwrap_or(0);
             let mut out = false;
             for p in self.peers.values_mut().filter(|p| p.connected) {
@@ -448,19 +487,29 @@ impl Drop for Voice {
     }
 }
 
-/// Active outputs as (id, name), for the mixer's "Saída" (web: enumerateDevices 'audiooutput').
-/// Own MTA thread: the window thread is STA.
-pub fn outputs() -> Vec<(String, String)> {
-    std::thread::spawn(|| {
+fn devices(dir: wasapi::Direction) -> Vec<(String, String)> {
+    std::thread::spawn(move || {
         use wasapi::*;
         if initialize_mta().is_err() {
             return vec![];
         }
-        let Ok(list) = DeviceEnumerator::new().and_then(|e| e.get_device_collection(&Direction::Render)) else { return vec![] };
+        let Ok(list) = DeviceEnumerator::new().and_then(|e| e.get_device_collection(&dir)) else { return vec![] };
         (&list).into_iter().flatten().filter_map(|d| Some((d.get_id().ok()?, d.get_friendlyname().ok()?))).collect()
     })
     .join()
     .unwrap_or_default()
+}
+
+/// Active outputs as (id, name), for the mixer's "Saída" (web: enumerateDevices 'audiooutput').
+/// Own MTA thread: the window thread is STA.
+pub fn outputs() -> Vec<(String, String)> {
+    devices(wasapi::Direction::Render)
+}
+
+/// Active capture devices as (id, name), for mic selection (web: enumerateDevices 'audioinput').
+/// Own MTA thread: the window thread is STA.
+pub fn inputs() -> Vec<(String, String)> {
+    devices(wasapi::Direction::Capture)
 }
 
 /// AEC reference for output `out`: `None` lets Windows use the default render endpoint.
@@ -472,12 +521,22 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(6)]
 }
 
-/// Default communications mic, 48 kHz mono f32 (Windows converts). Sends `Ok(aec_active)` once running.
-fn mic_thread(out: Sender<Vec<f32>>, aec: bool, aec_ref: Arc<Mutex<String>>, stop: Arc<AtomicBool>, ready: &Sender<Result<bool, String>>) -> Result<(), String> {
+/// Capture device `dev_id` ("" = default communications mic), 48 kHz mono f32 (Windows converts).
+/// Sends `Ok(aec_active)` once running.
+fn mic_thread(out: Sender<Vec<f32>>, aec: bool, aec_ref: Arc<Mutex<String>>, stop: Arc<AtomicBool>, dev_id: String, ready: &Sender<Result<bool, String>>) -> Result<(), String> {
     use wasapi::*;
     let err = |e: WasapiError| e.to_string();
     initialize_mta().ok().map_err(|e| e.to_string())?;
-    let device = DeviceEnumerator::new().map_err(err)?.get_default_device_for_role(&Direction::Capture, &Role::Communications).map_err(err)?;
+    let en = DeviceEnumerator::new().map_err(err)?;
+    let picked = (!dev_id.is_empty()).then(|| {
+        en.get_device_collection(&Direction::Capture).ok().and_then(|list| {
+            (&list).into_iter().flatten().find(|d| d.get_id().ok().as_deref() == Some(dev_id.as_str()))
+        })
+    }).flatten();
+    let device = match picked {
+        Some(d) => d,
+        None => en.get_default_device_for_role(&Direction::Capture, &Role::Communications).map_err(err)?,
+    };
     let mut client = device.get_iaudioclient().map_err(err)?;
     let props = AudioClientProperties::new();
     let props = if aec { props.set_category(StreamCategory::Communications) } else { props.set_option(StreamOption::Raw) };
@@ -618,5 +677,42 @@ mod tests {
         v.next = Instant::now() - Duration::from_millis(100);
         v.tick(Instant::now());
         assert_eq!(v.samples, 6 * FRAME as u64, "RTP clock runs while gated");
+    }
+
+    #[test]
+    fn mic_gain_scales_and_clamps() {
+        let mut s = vec![0.4, -0.6, 0.8, -0.9];
+        apply_mic_gain(&mut s, 0.0);
+        assert_eq!(s, vec![0.0, 0.0, 0.0, 0.0]);
+
+        let mut s = vec![0.4, -0.6, 0.8, -0.9];
+        apply_mic_gain(&mut s, 1.0);
+        assert_eq!(s, vec![0.4, -0.6, 0.8, -0.9]);
+
+        let mut s = vec![0.4, -0.6, 0.8, -0.9];
+        apply_mic_gain(&mut s, 2.0);
+        assert!((s[0] - 0.8).abs() < 1e-6);
+        assert_eq!(s[1], -1.0);
+        assert_eq!(s[2], 1.0);
+        assert_eq!(s[3], -1.0);
+    }
+
+    #[test]
+    fn command_updates_mic_gain_and_dev() {
+        let mut v = Voice::new("off", false);
+        assert_eq!(v.mic_gain, 1.0);
+        assert_eq!(v.mic_dev, "");
+
+        v.command(&json!({"micGain": 5.0}));
+        assert_eq!(v.mic_gain, 2.0);
+        v.command(&json!({"micGain": -1.0}));
+        assert_eq!(v.mic_gain, 0.0);
+        v.command(&json!({"micGain": 1.35}));
+        assert!((v.mic_gain - 1.35).abs() < 1e-6);
+
+        v.command(&json!({"micDev": "{mic-1}"}));
+        assert_eq!(v.mic_dev, "{mic-1}");
+        v.command(&json!({"micDev": ""}));
+        assert_eq!(v.mic_dev, "");
     }
 }
