@@ -1050,19 +1050,18 @@ fn main() {
             eprintln!("{}", relays.diagnostic());
         }
         let mut drain = |p: &mut Peer, want_key: &mut bool, relays: &mut turn::Relays, host_send_err: &mut u64| -> Instant {
-            // str0m's pacer (BWE on) lets one packet out per Input::Timeout and asks for the next
-            // 1 µs later; feeding that here instead of once per loop turn is what kept frames
-            // queued for ~1.5 s (slice 15a). Bounded so a busy pacer can't starve capture.
+            // Drain due pacer work, but don't advance str0m's clock to a future deadline.
+            // Bound each drain so a busy pacer can't starve capture.
             let mut fed = 0;
             loop {
                 match p.rtc.poll_output() {
                     Ok(Output::Timeout(t)) => {
                         let now = Instant::now();
-                        if t > now + Duration::from_millis(1) || fed >= 2000 {
+                        if t > now || fed >= 2000 {
                             return t;
                         }
                         fed += 1;
-                        let _ = p.rtc.handle_input(Input::Timeout(t.max(now)));
+                        let _ = p.rtc.handle_input(Input::Timeout(now));
                     }
                     Ok(Output::Transmit(t)) => {
                         // Test cap (slice 15a): only the host path is throttled.
@@ -1138,11 +1137,12 @@ fn main() {
             }
         }
         let now = Instant::now();
+        let mut media_deadline = now + Duration::from_millis(50);
         for p in peers.values_mut() {
             if now >= timeout || busy {
                 let _ = p.rtc.handle_input(Input::Timeout(now));
             }
-            drain(p, &mut want_key, &mut relays, &mut host_send_err);
+            media_deadline = media_deadline.min(drain(p, &mut want_key, &mut relays, &mut host_send_err));
         }
         vc.poll(&sock, now, busy, timeout);
         vc.retry(now, addr, &signaling);
@@ -1172,13 +1172,28 @@ fn main() {
             u.flush(&sock);
         }
         if !busy {
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(media_wait(Instant::now(), media_deadline));
         }
     }
 }
 
+fn media_wait(now: Instant, deadline: Instant) -> Duration {
+    // ponytail: preserve the 1 ms poll cap for other inputs; multiplex wakeups if needed.
+    deadline.saturating_duration_since(now).min(Duration::from_millis(1))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn media_wait_respects_deadline_and_poll_interval() {
+        use super::{media_wait, Duration, Instant};
+
+        let now = Instant::now();
+        assert_eq!(media_wait(now, now - Duration::from_micros(1)), Duration::ZERO);
+        assert_eq!(media_wait(now, now + Duration::from_micros(1)), Duration::from_micros(1));
+        assert_eq!(media_wait(now, now + Duration::from_secs(1)), Duration::from_millis(1));
+    }
+
     #[test]
     fn rung_steps_down_and_up_with_hysteresis() {
         use super::rung;

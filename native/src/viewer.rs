@@ -819,16 +819,22 @@ pub fn run(server: &str, code: &str, name: &str) {
             (rate_bytes, rate_at) = (0, Instant::now());
         }
         let tnow = Instant::now();
+        let mut media_deadline = tnow + Duration::from_millis(1);
         for c in kids.values_mut() {
             let _ = c.rtc.handle_input(Input::Timeout(tnow));
+            let mut fed = 0;
             loop {
                 match c.rtc.poll_output() {
-                    // With BWE on, the pacer releases one packet per timeout, the next due 1 µs
-                    // later: drain what is due now instead of one packet per loop pass.
-                    Ok(Output::Timeout(t)) if t <= Instant::now() + Duration::from_millis(1) => {
-                        let _ = c.rtc.handle_input(Input::Timeout(t.max(Instant::now())));
+                    Ok(Output::Timeout(t)) => {
+                        let now = Instant::now();
+                        // Drain only due work and leave time for receive and decode.
+                        if t > now || fed >= 2000 {
+                            media_deadline = media_deadline.min(t);
+                            break;
+                        }
+                        fed += 1;
+                        let _ = c.rtc.handle_input(Input::Timeout(now));
                     }
-                    Ok(Output::Timeout(_)) => break,
                     Ok(Output::Transmit(t)) => {
                         let _ = sock.send_to(&t.contents, t.destination);
                     }
@@ -1176,7 +1182,7 @@ pub fn run(server: &str, code: &str, name: &str) {
         }
 
         if !busy {
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(crate::media_wait(Instant::now(), media_deadline));
         }
     }
 }
