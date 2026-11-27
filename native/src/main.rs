@@ -429,7 +429,6 @@ fn main() {
     });
     let device_id = device_id();
     let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
-    let exit_on_eof = args.exit_on_eof;
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if let Ok(v) = serde_json::from_str(&line) {
@@ -437,9 +436,6 @@ fn main() {
                     break;
                 }
             }
-        }
-        if exit_on_eof {
-            std::process::exit(0);
         }
     });
 
@@ -516,24 +512,30 @@ fn main() {
             vc.tick(now);
             vc.poll(&sock, now, true, now);
             vc.retry(now, addr, &signaling);
-            if let Ok(v) = cmd_rx.recv_timeout(Duration::from_millis(5)) {
-                if v["cmd"] == "publish" && code.is_some() {
-                    args.window = v["window"].as_i64().filter(|h| *h != 0).map(|h| h as isize);
-                    args.monitor = v["monitor"].as_u64().map(|i| i as usize);
-                    if args.window.is_none() && args.monitor.is_none() { continue; }
-                    args.synth = false;
-                    if v["audio"] == false { args.audio = "off".into(); }
-                    if let Some(p) = v["priority"].as_str().and_then(Priority::parse) { args.priority = p; }
-                    if let Some(c) = v["codec"].as_str().and_then(Codec::parse) { args.codec = c; }
-                    if let Some(n) = v["upload"].as_f64().filter(|n| *n > 0.0) { args.upload_mbps = n; }
-                    if let Some(l) = v["latency"].as_str() { args.latency = l.into(); }
-                    break;
+            match cmd_rx.recv_timeout(Duration::from_millis(5)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) if args.exit_on_eof => return,
+                Err(_) => {}
+                Ok(v) => {
+                    if v["cmd"] == "publish" && code.is_some() {
+                        args.window = v["window"].as_i64().filter(|h| *h != 0).map(|h| h as isize);
+                        args.monitor = v["monitor"].as_u64().map(|i| i as usize);
+                        if args.window.is_none() && args.monitor.is_none() { continue; }
+                        args.synth = false;
+                        if v["audio"] == false { args.audio = "off".into(); }
+                        if let Some(p) = v["priority"].as_str().and_then(Priority::parse) { args.priority = p; }
+                        if let Some(c) = v["codec"].as_str().and_then(Codec::parse) { args.codec = c; }
+                        if let Some(n) = v["upload"].as_f64().filter(|n| *n > 0.0) { args.upload_mbps = n; }
+                        if let Some(l) = v["latency"].as_str() { args.latency = l.into(); }
+                        if let Some(m) = v["mode"].as_str() { args.mode = m.into(); }
+                        if let Some(k) = v["kbps"].as_u64().filter(|k| *k > 0) { args.kbps = k as u32; }
+                        break;
+                    }
+                    if v["cmd"] == "voice" { voice_command(&mut vc, &v, code.is_some()); }
+                    if let Some(w) = room::to_ws(&v) { signaling.send(w); }
+                    if v["cmd"] == "end" { signaling.send(json!({"type":"end"})); }
+                    if v["cmd"] == "settings" { signaling.send(json!({"type":"settings", "patch":v["patch"]})); }
+                    if v["cmd"] == "exclude" { args.exclude = v["names"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()); }
                 }
-                if v["cmd"] == "voice" { voice_command(&mut vc, &v, code.is_some()); }
-                if let Some(w) = room::to_ws(&v) { signaling.send(w); }
-                if v["cmd"] == "end" { signaling.send(json!({"type":"end"})); }
-                if v["cmd"] == "settings" { signaling.send(json!({"type":"settings", "patch":v["patch"]})); }
-                if v["cmd"] == "exclude" { args.exclude = v["names"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()); }
             }
         }
     }
@@ -756,7 +758,13 @@ fn main() {
         }
 
         // ── local commands ──
-        while let Ok(v) = cmd_rx.try_recv() {
+        loop {
+            let v = match cmd_rx.try_recv() {
+                Ok(v) => v,
+                // Let the presenter release its encoder before process teardown.
+                Err(mpsc::TryRecvError::Disconnected) if args.exit_on_eof => return,
+                Err(_) => break,
+            };
             match v["cmd"].as_str().unwrap_or_default() {
                 "stats" => out(json!({"stats": {
                     "w": w, "h": h, "encoder": enc.name, "codec": enc.codec.label(), "offered": offered.iter().map(|c| c.label()).collect::<Vec<_>>(), "notice": notice, "software": enc.software, "profile": format!("{:06x}", profile.level_id()),
