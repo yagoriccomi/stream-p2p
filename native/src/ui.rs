@@ -847,21 +847,24 @@ fn priority_index(saved: &str) -> i32 {
     PRIORITIES.iter().position(|p| *p == saved.trim()).unwrap_or(1) as i32
 }
 
-type Presenter = Arc<Mutex<Option<(Arc<()>, Child)>>>;
+#[derive(PartialEq)]
+enum Role { Presenter, Viewer }
 
-fn guarded<T>(slot: &Mutex<Option<(Arc<()>, T)>>, id: &Arc<()>, action: impl FnOnce()) {
+type ActiveChild = Arc<Mutex<Option<(Arc<Role>, Child)>>>;
+
+fn guarded<T>(slot: &Mutex<Option<(Arc<Role>, T)>>, id: &Arc<Role>, action: impl FnOnce()) {
     // Only the UI thread changes the slot. Release the lock before calling Slint.
     let current = slot.lock().unwrap().as_ref().is_some_and(|(active, _)| Arc::ptr_eq(active, id));
     if current { action(); }
 }
 
-fn presenter_callback(presenter: &Presenter, id: &Arc<()>, app: &slint::Weak<App>, action: impl FnOnce(App) + Send + 'static) {
+fn child_callback(presenter: &ActiveChild, id: &Arc<Role>, app: &slint::Weak<App>, action: impl FnOnce(App) + Send + 'static) {
     let (slot, id) = (presenter.clone(), id.clone());
     let _ = app.upgrade_in_event_loop(move |a| guarded(&slot, &id, || action(a)));
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: Presenter, id: Arc<()>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: ActiveChild, id: Arc<Role>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
@@ -882,7 +885,7 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(url) = line.strip_prefix("Convite: ") {
                 let url = url.to_string();
-                presenter_callback(&presenter, &id, &app, move |a| {
+                child_callback(&presenter, &id, &app, move |a| {
                     a.set_invite(url.into());
                     a.set_starting(false);
                     a.set_live(true);
@@ -890,17 +893,17 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
                     a.set_status("Ao vivo. Mande o convite para quem vai assistir.".into());
                 });
             } else if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
-                presenter_callback(&presenter, &id, &app, move |a| on_event(&a, m));
+                child_callback(&presenter, &id, &app, move |a| on_event(&a, m));
             } else if let Some(n) = line.strip_prefix("Aviso: ") {
                 let n = n.to_string();
                 // Stacked under the current status, so a second notice does not hide the first.
-                presenter_callback(&presenter, &id, &app, move |a| a.set_status(format!("{}
+                child_callback(&presenter, &id, &app, move |a| a.set_status(format!("{}
 {n}", a.get_status()).into()));
             }
         }
         let slot = presenter.clone();
         let why = reason.join().ok().flatten();
-        presenter_callback(&presenter, &id, &app, move |a| {
+        child_callback(&presenter, &id, &app, move |a| {
             slot.lock().unwrap().take();
             let _ = preview.send(Msg::Stop); // child gone: the preview capture goes with it
             a.set_invite("".into());
@@ -1077,7 +1080,7 @@ pub fn run(args: &Args) {
         move |i: i32| filtered_sources.borrow().get(i.max(0) as usize).map(|(s, _)| *s)
     };
     // Preview capture starts only with the stream (toggle), never on the picker.
-    let child: Presenter = Default::default();
+    let child: ActiveChild = Default::default();
 
     // "Áudio da tela inteira": apps with sound or mic now, polled every 2 s while a monitor is
     // picked (a window is its program alone). A switch saves the choice and, live, tells the child.
@@ -1110,7 +1113,7 @@ pub fn run(args: &Args) {
             let path = audio_off_path();
             let _ = std::fs::create_dir_all(path.parent().unwrap());
             let _ = std::fs::write(&path, off.join("\n"));
-            if let Some(stdin) = child.lock().unwrap().as_mut().and_then(|(_, c)| c.stdin.as_mut()) {
+            if let Some(stdin) = child.lock().unwrap().as_mut().filter(|(role, _)| **role == Role::Presenter).and_then(|(_, c)| c.stdin.as_mut()) {
                 let _ = writeln!(stdin, "{}", json!({"cmd": "exclude", "names": *off}));
             }
             if let Some(a) = weak.upgrade() {
@@ -1175,7 +1178,7 @@ pub fn run(args: &Args) {
             let path = priority_path();
             let _ = std::fs::create_dir_all(path.parent().unwrap());
             let _ = std::fs::write(&path, p);
-            if let Some(stdin) = child.lock().unwrap().as_mut().and_then(|(_, c)| c.stdin.as_mut()) {
+            if let Some(stdin) = child.lock().unwrap().as_mut().filter(|(role, _)| **role == Role::Presenter).and_then(|(_, c)| c.stdin.as_mut()) {
                 let _ = writeln!(stdin, "{}", json!({"cmd": "priority", "value": p}));
             }
         });
@@ -1204,7 +1207,7 @@ pub fn run(args: &Args) {
                 a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
             }
             // Live: the child swaps its capture, same session and viewers (web's "Trocar fonte").
-            if let Some(stdin) = child.lock().unwrap().as_mut().and_then(|(_, c)| c.stdin.as_mut()) {
+            if let Some(stdin) = child.lock().unwrap().as_mut().filter(|(role, _)| **role == Role::Presenter).and_then(|(_, c)| c.stdin.as_mut()) {
                 let _ = tx.send(Msg::Source(s));
                 if writeln!(stdin, "{}", s.cmd()).is_ok() {
                     if let Some(a) = weak.upgrade() {
@@ -1242,7 +1245,7 @@ pub fn run(args: &Args) {
             let Some(src) = src_of(a.get_source_index()) else { return };
             let audio_arg = if a.get_stream_audio() { audio.as_str() } else { "off" };
             let lat = LATENCIES[latency_idx.get()].0;
-            let id = Arc::new(());
+            let id = Arc::new(Role::Presenter);
             match start(&server, audio_arg, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone(), child.clone(), id.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
@@ -1296,10 +1299,9 @@ pub fn run(args: &Args) {
         });
     }
     // ponytail: "Assistir" opens the viewer in its own process and window (native.exe --watch);
-    // one at a time, killed with the app. A Slint watch screen comes when chat/voice need one.
-    let viewer: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
+    // The active slot also guards callbacks queued before leave or restart.
     {
-        let (viewer, weak, server) = (viewer.clone(), app.as_weak(), args.server.clone());
+        let (child, weak, server, tx) = (child.clone(), app.as_weak(), args.server.clone(), tx.clone());
         app.on_watch(move || {
             let a = weak.upgrade().unwrap();
             let raw = a.get_watch_code().to_string();
@@ -1308,15 +1310,36 @@ pub fn run(args: &Args) {
                 a.set_status("Cole o código da sessão (ou o link do convite).".into());
                 return;
             }
-            if let Some(mut c) = viewer.borrow_mut().take() {
+            if let Some((_, mut c)) = child.lock().unwrap().take() {
+                let _ = tx.send(Msg::Stop);
+                a.set_live(false);
+                a.set_starting(false);
+                a.set_invite("".into());
                 let _ = c.kill();
                 let _ = c.wait();
             }
             let exe = std::env::current_exe().unwrap_or_else(|_| "native.exe".into());
-            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim()]).stdin(std::process::Stdio::piped()).spawn() {
+            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim()]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
                 Ok(mut c) => {
                     cmd(&mut c, json!({"cmd": "streamAudio", "volume": a.get_stream_volume() / 100.0, "muted": a.get_stream_muted()}));
-                    *viewer.borrow_mut() = Some(c);
+                    voice_cmd(&mut c, &a);
+                    let out = c.stdout.take().unwrap();
+                    let id = Arc::new(Role::Viewer);
+                    *child.lock().unwrap() = Some((id.clone(), c));
+                    let (slot, weak) = (child.clone(), weak.clone());
+                    std::thread::spawn(move || {
+                        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                            if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
+                                child_callback(&slot, &id, &weak, move |a| on_event(&a, m));
+                            }
+                        }
+                        let done = slot.clone();
+                        child_callback(&slot, &id, &weak, move |a| {
+                            done.lock().unwrap().take();
+                            a.set_screen("home".into());
+                            a.set_status("Espectador encerrado.".into());
+                        });
+                    });
                     a.set_status(format!("Abrindo a sessão {code} numa janela própria…").into());
                 }
                 Err(e) => a.set_status(format!("Não deu para assistir: {e}").into()),
@@ -1324,41 +1347,37 @@ pub fn run(args: &Args) {
         });
     }
     {
-        let (viewer, weak) = (viewer.clone(), app.as_weak());
+        let (child, weak) = (child.clone(), app.as_weak());
         app.on_stream_volume_changed(move |v| {
-            if let (Some(c), Some(a)) = (viewer.borrow_mut().as_mut(), weak.upgrade()) {
+            if let (Some((_, c)), Some(a)) = (child.lock().unwrap().as_mut().filter(|(role, _)| **role == Role::Viewer), weak.upgrade()) {
                 cmd(c, json!({"cmd": "streamAudio", "volume": v / 100.0, "muted": a.get_stream_muted()}));
             }
         });
     }
     {
-        let (viewer, weak) = (viewer.clone(), app.as_weak());
+        let (child, weak) = (child.clone(), app.as_weak());
         app.on_stream_mute_toggled(move |m| {
-            if let (Some(c), Some(a)) = (viewer.borrow_mut().as_mut(), weak.upgrade()) {
+            if let (Some((_, c)), Some(a)) = (child.lock().unwrap().as_mut().filter(|(role, _)| **role == Role::Viewer), weak.upgrade()) {
                 cmd(c, json!({"cmd": "streamAudio", "volume": a.get_stream_volume() / 100.0, "muted": m}));
             }
         });
     }
     {
-        let (child, viewer) = (child.clone(), viewer.clone());
+        let child = child.clone();
         app.on_rule_toggled(move |k, v| {
             let mut patch = serde_json::Map::new();
             patch.insert(k.to_string(), json!(v));
             let payload = json!({"cmd": "settings", "patch": patch});
             if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 cmd(c, payload);
-            } else if let Some(c) = viewer.borrow_mut().as_mut() {
-                cmd(c, payload);
             }
         });
     }
     {
-        let (child, viewer) = (child.clone(), viewer.clone());
+        let child = child.clone();
         app.on_end_all(move || {
             let payload = json!({"cmd": "end"});
             if let Some((_, c)) = child.lock().unwrap().as_mut() {
-                cmd(c, payload);
-            } else if let Some(c) = viewer.borrow_mut().as_mut() {
                 cmd(c, payload);
             }
         });
@@ -1511,7 +1530,7 @@ pub fn run(args: &Args) {
     let _shell = crate::shell::attach(&app);
     app.run().unwrap();
     crate::shell::detach();
-    for mut c in [child.lock().unwrap().take().map(|(_, c)| c), viewer.borrow_mut().take()].into_iter().flatten() {
+    if let Some((_, mut c)) = child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
     }
@@ -1524,12 +1543,12 @@ mod tests {
 
     #[test]
     fn delayed_callbacks_cannot_touch_a_replacement() {
-        let old = Arc::new(());
+        let old = Arc::new(Role::Viewer);
         let slot = Mutex::new(Some((old.clone(), 1)));
         let delayed = || guarded(&slot, &old, || panic!("stale callback"));
         slot.lock().unwrap().take(); // stop or leave, before the UI drains its queue
         delayed();
-        let new = Arc::new(());
+        let new = Arc::new(Role::Presenter);
         *slot.lock().unwrap() = Some((new.clone(), 2));
         delayed();
         guarded(&slot, &new, || { assert_eq!(slot.lock().unwrap().take().unwrap().1, 2); });

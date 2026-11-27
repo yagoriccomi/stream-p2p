@@ -349,7 +349,8 @@ impl Voice {
         let peers: serde_json::Map<String, Value> = self.peers.iter().map(|(id, p)| {
             (id.clone(), json!({"connected": p.connected, "packets": p.packets, "recv": p.recv.json()}))
         }).collect();
-        json!({"mic": self.mic, "ptt": self.ptt, "pttDown": self.ptt_down, "deaf": self.mix.lock().unwrap().deaf, "master": self.mix.lock().unwrap().master, "out": self.out,
+        let mix = self.mix.lock().unwrap();
+        json!({"mic": self.mic, "ptt": self.ptt, "pttDown": self.ptt_down, "deaf": mix.deaf, "master": mix.master, "out": self.out,
             "micDev": self.mic_dev, "micGain": self.mic_gain,
             "sending": sending(self.mic, self.ptt, self.ptt_down), "aec": self.aec,
             "sentPackets": self.sent_packets, "sent": self.sent.json(), "peers": peers})

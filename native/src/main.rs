@@ -412,7 +412,7 @@ fn main() {
     turn::FAIL.store(turn::fail_mask(&std::env::var("SP2P_TURN_FAIL").unwrap_or_default()), std::sync::atomic::Ordering::Relaxed);
     audio::FAIL.store(std::env::var("SP2P_AUDIO_FAIL").is_ok(), std::sync::atomic::Ordering::Relaxed);
     if let Some(code) = &args.watch {
-        viewer::run(&args.server, code, if args.name == "Transmissor" { "Espectador" } else { &args.name });
+        viewer::run(&args.server, code, if args.name == "Transmissor" { "Espectador" } else { &args.name }, &args.voice, args.voice_aec);
         return;
     }
 
