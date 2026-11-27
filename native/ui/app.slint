@@ -339,7 +339,8 @@ export component App inherits Window {
             dismissed => { root.setup = false; }
             picker := SourceDialog {
                 preview-image: root.local-preview;
-                x: (parent.width - self.width) / 2; y: max(16px, (parent.height - self.preferred-height) / 2);
+                height: self.preferred-height;
+                x: (parent.width - self.width) / 2; y: max(16px, (parent.height - self.height) / 2);
                 swap: root.live;
                 category <=> root.source-category;
                 monitor-count: root.monitor-count;
