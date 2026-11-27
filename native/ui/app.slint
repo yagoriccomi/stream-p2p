@@ -133,9 +133,15 @@ export component App inherits Window {
     in property <[string]> pass-ids;
     in property <[MenuItem]> menu-items;
     in property <[string]> menu-keys; // ação de cada item: act(...) com o id da pessoa
+    callback apply-source();
     callback open-menu(int); // ui.rs preenche menu-items/menu-keys
-    out property <length> preview-x: preview.absolute-position.x;
-    out property <length> preview-y: preview.absolute-position.y;
+    out property <length> preview-x: setup ? picker.preview-x : preview.absolute-position.x;
+    out property <length> preview-y: setup ? picker.preview-y : preview.absolute-position.y;
+    out property <length> preview-width: setup ? picker.preview-width : preview.width;
+    out property <bool> stage-uncovered: drawer == "" && menu-for < 0 && confirm == "" && !renaming && !passing && req-text == "";
+    in property <int> preview-generation;
+    in property <bool> preview-ready;
+    in property <image> local-preview;
 
     in-out property <string> tab: "chat";   // painel lateral: "chat" | "people" | "metrics" | "" (fechado)
     in-out property <string> drawer;        // "" | "volume" | "ajustes"
@@ -200,8 +206,13 @@ export component App inherits Window {
             // Prévia local (WGC) e vídeo recebido, object-fit contain no palco.
             Image { width: 100%; height: 100%; source: root.video; image-fit: contain; visible: root.has-video; }
             preview := Rectangle {
-                x: (parent.width - 960px) / 2; y: (parent.height - 540px) / 2;
-                width: 960px; height: 540px;
+                property <length> left-edge: pp.visible ? pp.x + pp.width + Tokens.edge : Tokens.edge;
+                property <length> right-edge: side.visible ? side.x - Tokens.edge : parent.width - Tokens.edge;
+                width: max(0px, min(self.right-edge - self.left-edge, (dock.y - Tokens.top-panels) * 16 / 9));
+                height: self.width * 9 / 16;
+                x: (self.left-edge + self.right-edge - self.width) / 2;
+                y: (Tokens.top-panels + dock.y - self.height) / 2;
+                Image { source: root.local-preview; visible: root.presenting && root.live && !root.setup; image-fit: contain; }
                 accessible-role: image;
                 accessible-label: "Prévia do que você vai transmitir";
             }
@@ -323,9 +334,11 @@ export component App inherits Window {
                 save => { root.drawer = ""; }
             }
         }
-        if root.setup: Backdrop {
+        Backdrop {
+            visible: root.setup;
             dismissed => { root.setup = false; }
-            SourceDialog {
+            picker := SourceDialog {
+                preview-image: root.local-preview;
                 x: (parent.width - self.width) / 2; y: max(16px, (parent.height - self.preferred-height) / 2);
                 swap: root.live;
                 category <=> root.source-category;
@@ -348,7 +361,7 @@ export component App inherits Window {
                 measure => { root.measure(); }
                 audio-toggled(on) => { root.stream-audio-toggled(on); }
                 app-toggled(i, on) => { root.app-toggled(root.apps[i].name, on); }
-                start => { root.setup = false; if !root.live && !root.starting { root.toggle(false); } }
+                start => { root.setup = false; if root.live { root.apply-source(); } else if !root.starting { root.toggle(false); } }
                 close => { root.setup = false; }
             }
         }

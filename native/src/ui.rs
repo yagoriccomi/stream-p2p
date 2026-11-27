@@ -238,7 +238,7 @@ enum Target {
 
 enum Msg {
     Frame,
-    Source(Src),
+    Source(Src, i32),
     Stop,
     Hwnd(isize),
 }
@@ -321,6 +321,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
     let mut ovs: Vec<ID3D11VideoProcessorOutputView> = vec![];
     let (mut k, mut sig) = (0usize, 0u64);
     let mut pace = Pace { next: Instant::now() };
+    let mut generation = 0;
     let mut shown = false; // swapchain: placeholder text hidden after the first present
     let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
         ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -332,7 +333,9 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
     };
     while let Ok(m) = rx.recv() {
         match m {
-            Msg::Source(src) => {
+            Msg::Source(src, id) => {
+                generation = id;
+                shown = false;
                 cap = None;
                 match open(src, &d11, &c11, &tx) {
                     Ok(c) => {
@@ -397,6 +400,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
                         std::mem::ManuallyDrop::drop(&mut s.pInputSurface);
                         r
                     };
+                    let id = generation;
                     match &target {
                         Target::Pool(_, sy) => {
                             // reuse texture k only after D3D12 finished the last render that sampled it
@@ -411,10 +415,10 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
                             c11_4.Flush();
                             let (sy, kk, s) = (sy.clone(), k, sig);
                             let _ = app.upgrade_in_event_loop(move |a| {
+                                if a.get_preview_generation() != id { return; }
                                 *sy.cur.lock().unwrap() = (kk, s);
-                                a.set_video(IMAGES.with(|v| v.borrow()[kk].clone()));
-                                a.set_video_blur(BLURS.with(|v| v.borrow()[kk].clone()));
-                                a.set_has_video(true);
+                                a.set_local_preview(IMAGES.with(|v| v.borrow()[kk].clone()));
+                                a.set_preview_ready(true);
                             });
                         }
                         Target::Readback(rgba, staging) => {
@@ -430,8 +434,9 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
                                 }
                                 c11.Unmap(staging, 0);
                                 let _ = app.upgrade_in_event_loop(move |a| {
-                                    a.set_video(slint::Image::from_rgba8(buf));
-                                    a.set_has_video(true);
+                                    if a.get_preview_generation() != id { return; }
+                                    a.set_local_preview(slint::Image::from_rgba8(buf));
+                                    a.set_preview_ready(true);
                                 });
                             }
                         }
@@ -443,7 +448,7 @@ fn worker(rx: Receiver<Msg>, tx: Sender<Msg>, d11: ID3D11Device, c11: ID3D11Devi
                             let _ = sc.Present(1, DXGI_PRESENT(0));
                             if !shown {
                                 shown = true;
-                                let _ = app.upgrade_in_event_loop(|a| a.set_has_video(true));
+                                let _ = app.upgrade_in_event_loop(move |a| if a.get_preview_generation() == id { a.set_preview_ready(true); });
                             }
                         }
                         Target::Swapchain(None) => {}
@@ -971,6 +976,10 @@ fn record_stderr(stderr: impl BufRead, dir: &std::path::Path) -> Option<&'static
     last
 }
 
+fn preview_source(setup: bool, selected: Option<Src>, presenting: bool, committed: Option<Src>) -> Option<Src> {
+    if setup { selected } else if presenting { committed } else { None }
+}
+
 pub fn run(args: &Args) {
     let mode = args.render; // SP2P_FEMTOVG=1 swaps only the renderer (swapchain mode included)
     if mode == Render::Femtovg {
@@ -1101,7 +1110,7 @@ pub fn run(args: &Args) {
         let filtered_sources = filtered_sources.clone();
         move |i: i32| filtered_sources.borrow().get(i.max(0) as usize).map(|(s, _)| *s)
     };
-    // Preview capture starts only with the stream (toggle), never on the picker.
+    let committed = std::rc::Rc::new(std::cell::Cell::new(None));
     let child: ActiveChild = Default::default();
 
     // "Áudio da tela inteira": apps with sound or mic now, polled every 2 s while a monitor is
@@ -1221,18 +1230,24 @@ pub fn run(args: &Args) {
         });
     }
     {
-        let (tx, src_of, child, weak) = (tx.clone(), src_of.clone(), child.clone(), app.as_weak());
+        let (src_of, weak) = (src_of.clone(), app.as_weak());
         app.on_source_changed(move |i| {
             let Some(s) = src_of(i) else { return };
             on_monitor.store(matches!(s, Src::Monitor(_)), Ordering::Relaxed);
             if let Some(a) = weak.upgrade() {
                 a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
             }
-            if !weak.upgrade().is_some_and(|a| a.get_live()) { return; }
+        });
+    }
+    {
+        let (src_of, child, weak, committed) = (src_of.clone(), child.clone(), app.as_weak(), committed.clone());
+        app.on_apply_source(move || {
+            let Some(a) = weak.upgrade() else { return };
+            let Some(s) = src_of(a.get_source_index()) else { return };
             // Live: the child swaps its capture, same session and viewers (web's "Trocar fonte").
             if let Some(stdin) = child.lock().unwrap().as_mut().filter(|(role, _)| **role == Role::Presenter).and_then(|(_, c)| c.stdin.as_mut()) {
-                let _ = tx.send(Msg::Source(s));
                 if writeln!(stdin, "{}", s.cmd()).is_ok() {
+                    committed.set(Some(s));
                     if let Some(a) = weak.upgrade() {
                         a.set_status("Fonte trocada. A transmissão continua.".into());
                     }
@@ -1249,7 +1264,7 @@ pub fn run(args: &Args) {
         });
     }
     {
-        let (child, weak, server, audio, off, latency_idx, tx) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone(), tx.clone());
+        let (child, weak, server, audio, off, latency_idx, tx, committed, src_of) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone(), tx.clone(), committed.clone(), src_of.clone());
         let voice = args.voice.clone();
         app.on_toggle(move |create| {
             let a = weak.upgrade().unwrap();
@@ -1266,13 +1281,14 @@ pub fn run(args: &Args) {
                     v["latency"] = json!(LATENCIES[latency_idx.get()].0);
                     cmd(c, v);
                     voice_cmd(c, &a);
+                    committed.set(Some(src));
                     a.set_starting(true);
-                    let _ = tx.send(Msg::Source(src));
                 }
                 return;
             }
             let previous = child.lock().unwrap().take();
             if let Some((_, mut c)) = previous {
+                committed.set(None);
                 let _ = tx.send(Msg::Stop);
                 let _ = c.kill();
                 let _ = c.wait();
@@ -1292,7 +1308,7 @@ pub fn run(args: &Args) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.lock().unwrap() = Some((id, c));
-                    if let Some(s) = src { let _ = tx.send(Msg::Source(s)); }
+                    committed.set(src);
                     a.set_starting(true);
                     a.set_status("Criando a sessão no servidor…".into());
                 }
@@ -1343,13 +1359,14 @@ pub fn run(args: &Args) {
     // ponytail: "Assistir" opens the viewer in its own process and window (native.exe --watch);
     // The active slot also guards callbacks queued before leave or restart.
     {
-        let (child, weak, server, tx) = (child.clone(), app.as_weak(), args.server.clone(), tx.clone());
+        let (child, weak, server, tx, committed) = (child.clone(), app.as_weak(), args.server.clone(), tx.clone(), committed.clone());
         let voice = args.voice.clone();
         app.on_watch(move || {
             let a = weak.upgrade().unwrap();
             let raw = a.get_watch_code().to_string();
             let code = raw.trim().rsplit("code=").next().unwrap_or_default().split(['&', '#']).next().unwrap_or_default().to_string();
             if let Some((_, mut c)) = child.lock().unwrap().take() {
+                committed.set(None);
                 let _ = tx.send(Msg::Stop);
                 a.set_live(false);
                 a.set_starting(false);
@@ -1456,8 +1473,9 @@ pub fn run(args: &Args) {
         }
     } });
     app.on_fullscreen({ let w = app.as_weak(); move || if let Some(a) = w.upgrade() { a.window().set_fullscreen(!a.window().is_fullscreen()) } });
-    app.on_leave({ let (child, tx, w) = (child.clone(), tx.clone(), app.as_weak()); move || if let Some(a) = w.upgrade() {
+    app.on_leave({ let (child, tx, committed, w) = (child.clone(), tx.clone(), committed.clone(), app.as_weak()); move || if let Some(a) = w.upgrade() {
         let previous = child.lock().unwrap().take();
+        committed.set(None);
         if let Some((_, mut c)) = previous {
             let _ = tx.send(Msg::Stop);
             let _ = c.kill();
@@ -1513,13 +1531,24 @@ pub fn run(args: &Args) {
     }
     // swapchain: child HWND over the preview area, moved with the layout
     let mut timers = vec![];
-    if mode == Render::Swapchain {
+    {
+        let mut current = None;
         let t = slint::Timer::default();
         let (weak, tx) = (app.as_weak(), tx.clone());
         let mut child_hwnd: Option<HWND> = None;
         let mut last = RECT::default();
-        t.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
+        t.start(slint::TimerMode::Repeated, Duration::from_millis(32), move || {
             let Some(a) = weak.upgrade() else { return };
+            let wanted = preview_source(a.get_setup(), src_of(a.get_source_index()), a.get_screen() == "sessao" && a.get_presenting() && a.get_live(), committed.get());
+            if wanted != current {
+                current = wanted;
+                let id = a.get_preview_generation().wrapping_add(1);
+                a.set_preview_generation(id);
+                a.set_local_preview(Default::default());
+                a.set_preview_ready(false);
+                let _ = tx.send(wanted.map_or(Msg::Stop, |src| Msg::Source(src, id)));
+            }
+            if mode != Render::Swapchain { return; }
             let h = match child_hwnd {
                 Some(h) => h,
                 None => {
@@ -1535,9 +1564,9 @@ pub fn run(args: &Args) {
             };
             let s = a.window().scale_factor();
             let (x, y) = ((a.get_preview_x() * s).round() as i32 + 1, (a.get_preview_y() * s).round() as i32 + 1);
-            let (w, hh) = ((PW as f32 * s).round() as i32 - 2, (PH as f32 * s).round() as i32 - 2);
+            let (w, hh) = ((a.get_preview_width() * s).round() as i32 - 2, (a.get_preview_width() * 9.0 / 16.0 * s).round() as i32 - 2);
             // Child HWND sits above Slint: only show it where the preview belongs (own stream in session).
-            let on = a.get_screen() == "sessao" && a.get_presenting();
+            let on = wanted.is_some() && a.get_preview_ready() && w > 0 && hh > 0 && (a.get_setup() || a.get_stage_uncovered());
             let r = if on { RECT { left: x, top: y, right: w, bottom: hh } } else { RECT::default() };
             if r != last {
                 last = r;
@@ -1614,6 +1643,18 @@ mod tests {
         delayed();
         guarded(&slot, &new, || { assert_eq!(slot.lock().unwrap().take().unwrap().1, 2); });
         assert!(slot.lock().unwrap().is_none()); // exit leaves the first retry free to start
+    }
+
+    #[test]
+    fn picker_preview_is_private_until_confirmed() {
+        let old = Some(Src::Monitor(1));
+        let picked = Some(Src::Window(2));
+        assert_eq!(preview_source(true, picked, false, None), picked);
+        assert_eq!(preview_source(false, picked, false, None), None);
+        assert_eq!(preview_source(true, None, true, old), None);
+        assert_eq!(preview_source(true, picked, true, old), picked);
+        assert_eq!(preview_source(false, picked, true, old), old);
+        assert_eq!(preview_source(false, picked, true, picked), picked);
     }
 
     #[test]

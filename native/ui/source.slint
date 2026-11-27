@@ -59,6 +59,10 @@ export component SourceDialog inherits Rectangle {
     in property <int> monitor-count;
     in property <int> window-count;
     in property <[SourceItem]> sources;
+    in property <image> preview-image;
+    out property <length> preview-x: grid.absolute-position.x + mod(max(0, selected), section.cols) * (section.cw + 10px) + 10px;
+    out property <length> preview-y: grid.absolute-position.y + floor(max(0, selected) / section.cols) * (grid.card-h + 10px) + 10px;
+    out property <length> preview-width: section.cw - 20px;
     in-out property <int> selected;
     in property <[string]> modes;
     in-out property <int> mode;
@@ -104,7 +108,7 @@ export component SourceDialog inherits Rectangle {
             }
             Button { kind: "ghost"; icon-only: true; icon: Icons.close; has-icon: true; label: "Fechar"; clicked => { root.close(); } }
         }
-        Section {
+        section := Section {
             SectionTitle { text: "FONTE"; }
             Segmented {
                 label: "Categoria da fonte";
@@ -118,8 +122,13 @@ export component SourceDialog inherits Rectangle {
             property <length> iw: self.width - 2 * (Tokens.section-pad + 1px);
             property <int> cols: max(1, floor((iw + 10px) / 170px));
             property <length> cw: (iw - (cols - 1) * 10px) / cols;
-            Rectangle {
-                height: ceil(sources.length / cols) * (card-h + 10px) - 10px;
+            grid := Rectangle {
+                height: max(0px, ceil(sources.length / cols) * (card-h + 10px) - 10px);
+                Image {
+                    x: root.preview-x - grid.absolute-position.x; y: root.preview-y - grid.absolute-position.y;
+                    width: root.preview-width; height: self.width * 9 / 16;
+                    z: 1; source: root.preview-image; image-fit: contain;
+                }
                 property <length> card-h: (cw - 20px) * 9 / 16 + 20px + 6px + 13px * 1.45;
                 for s[i] in sources: SourceCard {
                     x: mod(i, cols) * (cw + 10px);
