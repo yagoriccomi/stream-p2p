@@ -2,7 +2,7 @@
 //! streams the screen (1080p60, H.264) + system audio (Opus) to web viewers.
 //!
 //! native.exe --server <url> [--name N] [--monitor I] [--synth] [--audio system|tone|off] [--exclude A,B]
-//!            [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps N] [--upload MBPS]
+//!            [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps N] [--mode 720p30|1080p60|1440p60] [--upload MBPS]
 //! stdout: the invite link, then JSON lines answering stdin commands (tests, and the 1b UI later):
 //!   {"cmd":"stats"} | {"cmd":"bitrate","kbps":N} | {"cmd":"fault","n":N}
 //!   {"cmd":"retry"} (TURN again) | {"cmd":"diag"} (TURN diagnostic, no credentials) | {"cmd":"audioSettings"}
@@ -65,7 +65,6 @@ use capture::{Screen, Synth, FPS, MAX_H, MAX_W};
 use encode::{Codec, Encoder, Faults, Profile, E_UNEXPECTED};
 use net::{Answer, Peer, PT_OPUS};
 
-const MODE: &str = "1080p60";
 const DEFAULT_KBPS: u32 = 8000; // server/topology.js MODES['1080p60']
 const KEY_MIN_GAP: Duration = Duration::from_millis(500);
 /// Recreates of the same encoder before falling back: other format to H.264, then GPU to software [ADR §2.9].
@@ -98,12 +97,13 @@ pub struct Args {
     voice_aec: bool,
     watch: Option<String>,
     latency: String,
+    mode: String,
 }
 
-pub const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--exclude app1,app2] [--priority quality|balanced|fps] [--no-bwe] [--voice mic|tone|off] [--voice-aec on|off] [--latency auto|80|150|300]";
+pub const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--mode 720p30|1080p60|1440p60] [--kbps <n>] [--upload <Mbps>] [--exclude app1,app2] [--priority quality|balanced|fps] [--no-bwe] [--voice mic|tone|off] [--voice-aec on|off] [--latency auto|80|150|300]";
 
 pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: true, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, lobby: false, voice: "mic".into(), voice_aec: true, watch: None, latency: "auto".into() };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: true, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, lobby: false, voice: "mic".into(), voice_aec: true, watch: None, latency: "auto".into(), mode: "1080p60".into() };
     if let Ok(v) = std::env::var("SP2P_CODEC") {
         a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
     }
@@ -146,6 +146,12 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> 
             "--no-bwe" => a.bwe = false,
             "--upload" => a.upload_mbps = val()?.parse().ok().filter(|&m: &f64| m > 0.0).ok_or("--upload: Mbps > 0")?,
             "--latency" => a.latency = val()?,
+            "--mode" => {
+                a.mode = val()?;
+                if !ui::MODES.iter().any(|&(name, _)| name == a.mode) {
+                    return Err(format!("--mode inválido: {}", a.mode));
+                }
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             _ => return Err(format!("argumento desconhecido: {k}\n{USAGE}")),
         }
@@ -587,7 +593,7 @@ fn main() {
         "300" => json!(300),
         _ => json!("auto"),
     };
-    let start_msg = |src: &str| json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": src, "latency": latency_json});
+    let start_msg = |src: &str| json!({"type": "startStream", "mode": args.mode, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": src, "latency": latency_json});
     if args.lobby {
         signaling.send(start_msg(src_kind));
         signaling.send(json!({"type":"mic", "on":vc.mic}));
@@ -675,7 +681,7 @@ fn main() {
                     if !start_sent && s["presenterId"].as_str() != Some(me.as_str()) {
                         start_sent = true;
                         signaling.send(start_msg(src_kind));
-                        eprintln!("transmissão: iniciada ({MODE})");
+                        eprintln!("transmissão: iniciada ({})", args.mode);
                     }
                 }
                 "child" => {

@@ -702,6 +702,8 @@ fn on_event(a: &App, m: serde_json::Value) {
                 && (s["ownerId"].as_str() == Some(me)
                     || s["members"].as_array().into_iter().flatten().any(|p| p["id"] == me && p["role"] == "owner"));
             a.set_is_owner(is_owner);
+            a.set_room_others(s["members"].as_array().map_or(0, |v| v.len().saturating_sub(1)) as i32);
+            refresh_quota(a);
             if let Some(st) = s["settings"].as_object() {
                 if let Some(v) = st.get("locked").and_then(|v| v.as_bool()) {
                     a.set_rule_locked(v);
@@ -761,6 +763,31 @@ fn show_feedback(a: &App, t: &str, icon: MESSAGEBOX_STYLE) {
 }
 
 /// web/stream.js PRIORITIES, in the ComboBox order; saved by name, balanced when unknown.
+/// web/stream.js MODES: name and kbps per viewer.
+pub(crate) const MODES: [(&str, u32); 3] = [("720p30", 4000), ("1080p60", 8000), ("1440p60", 15000)];
+
+/// web/app.js q-quota: direct receivers from 80% of upload; warn when only one gets it direct.
+fn quota_text(upload: u32, kbps: u32, others: usize) -> (String, bool) {
+    if upload == 0 {
+        return ("Informe o upload para calcular quantas pessoas recebem direto.".into(), false);
+    }
+    let quota = ((upload as u64 * 800) / kbps as u64).max(1) as usize;
+    let rest = if others > quota { format!("as outras {} recebem via retransmissão (+30 ms por salto, compensado no buffer).", others - quota) } else { "todo mundo recebe direto.".into() };
+    let mbps = kbps as f64 / 1000.0;
+    (format!("{mbps} Mbps por pessoa. Seu upload envia direto para {quota} {}; {rest}", if quota == 1 { "pessoa" } else { "pessoas" }), quota == 1 && others > 1)
+}
+
+fn quality_args((name, kbps): (&str, u32)) -> [String; 4] {
+    ["--mode".into(), name.into(), "--kbps".into(), kbps.to_string()]
+}
+
+fn refresh_quota(a: &App) {
+    let up = parse_upload(&a.get_upload_input()).unwrap_or(0);
+    let (t, w) = quota_text(up, MODES[a.get_quality_index().clamp(0, 2) as usize].1, a.get_room_others().max(0) as usize);
+    a.set_quota_text(t.into());
+    a.set_quota_warn(w);
+}
+
 const PRIORITIES: [&str; 3] = ["quality", "balanced", "fps"];
 const CODECS: [&str; 5] = ["h264", "h265", "av1", "vp9", "vp8"];
 const LATENCIES: [(&str, &str); 4] = [
@@ -841,6 +868,7 @@ fn measure_upload(server: String, app: slint::Weak<App>) {
                 Ok((m, over)) => {
                     a.set_measured(true);
                     a.set_upload_input(m.to_string().into());
+                    refresh_quota(&a);
                     a.set_upload_text(if over { format!("Medido agora: mais de {} Mbps", crate::speedtest::MAX_MBPS) } else { format!("Medido agora: {m} Mbps") }.into());
                 }
                 Err(e) => a.set_upload_text(e.into()),
@@ -888,13 +916,14 @@ fn child_voice_args() {
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, voice: &str, name: &str, src: Option<Src>, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: ActiveChild, id: Arc<Role>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, voice: &str, name: &str, src: Option<Src>, mode: (&str, u32), off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: ActiveChild, id: Arc<Role>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
     let mut a = vec!["--server".to_string(), server.into(), "--name".into(), name.into(), "--audio".into(), audio.into(), "--exit-on-stdin-eof".into()];
     a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
     a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into(), "--latency".into(), latency.into()]);
+    a.extend(quality_args(mode));
     a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(presenter_source_args(src, voice));
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -1171,11 +1200,18 @@ pub fn run(args: &Args) {
         let (server, weak) = (args.server.clone(), app.as_weak());
         app.on_measure(move || measure_upload(server.clone(), weak.clone()));
     }
-    app.on_upload_edited(|t| {
-        if let Some(v) = parse_upload(&t) {
-            save_upload(v);
-        }
-    });
+    {
+        let weak = app.as_weak();
+        app.on_upload_edited(move |t| {
+            if let Some(v) = parse_upload(&t) {
+                save_upload(v);
+            }
+            weak.upgrade().inspect(refresh_quota);
+        });
+        let weak = app.as_weak();
+        app.on_quality_changed(move |_| { weak.upgrade().inspect(refresh_quota); });
+    }
+    refresh_quota(&app);
     let saved = std::fs::read_to_string(codec_path()).unwrap_or_default();
     app.set_codec_index(CODECS.iter().position(|c| *c == saved.trim()).unwrap_or(0) as i32);
     app.on_codec_changed(|i| {
@@ -1304,7 +1340,7 @@ pub fn run(args: &Args) {
             let audio_arg = if a.get_stream_audio() { audio.as_str() } else { "off" };
             let lat = LATENCIES[latency_idx.get()].0;
             let id = Arc::new(Role::Presenter);
-            match start(&server, audio_arg, &voice, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone(), child.clone(), id.clone()) {
+            match start(&server, audio_arg, &voice, a.get_name().trim(), src, MODES[a.get_quality_index().clamp(0, 2) as usize], &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone(), child.clone(), id.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.lock().unwrap() = Some((id, c));
@@ -1662,6 +1698,23 @@ mod tests {
         for c in super::CODECS {
             assert!(crate::encode::Codec::parse(c).is_some(), "{c}");
         }
+    }
+
+    #[test]
+    fn t09_child_quality() {
+        for (i, (name, kbps)) in [("720p30", 4000), ("1080p60", 8000), ("1440p60", 15000)].into_iter().enumerate() {
+            let argv = ["--server".into(), "http://localhost".into()].into_iter().chain(super::quality_args(super::MODES[i]));
+            let args = crate::parse_args(argv).unwrap();
+            assert_eq!((args.mode.as_str(), args.kbps), (name, kbps));
+        }
+    }
+
+    #[test]
+    fn t09_quota_matches_web() {
+        assert_eq!(super::quota_text(20, 8000, 1), ("8 Mbps por pessoa. Seu upload envia direto para 2 pessoas; todo mundo recebe direto.".into(), false));
+        assert_eq!(super::quota_text(5, 8000, 4), ("8 Mbps por pessoa. Seu upload envia direto para 1 pessoa; as outras 3 recebem via retransmissão (+30 ms por salto, compensado no buffer).".into(), true));
+        assert_eq!(super::quota_text(20, 15000, 0).0, "15 Mbps por pessoa. Seu upload envia direto para 1 pessoa; todo mundo recebe direto.");
+        assert!(!super::quota_text(0, 4000, 3).1);
     }
 
     #[test]

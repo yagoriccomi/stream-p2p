@@ -88,6 +88,11 @@ export component App inherits Window {
     in property <[AudioApp]> apps;
     callback app-toggled(string, bool);
     in-out property <int> priority-index: 1;
+    in-out property <int> quality-index: 1; // web MODES: 720p30, 1080p60, 1440p60
+    in property <int> room-others;
+    in property <string> quota-text;
+    in property <bool> quota-warn;
+    callback quality-changed(int);
     in-out property <int> codec-index;
     callback codec-changed(int);
     in property <string> upload-text: "Ainda não medido. Clique em Medir antes de transmitir.";
@@ -347,17 +352,18 @@ export component App inherits Window {
                 window-count: root.window-count;
                 sources: root.source-items;
                 selected <=> root.source-index;
-                modes: root.priorities;
-                mode <=> root.priority-index;
+                modes: ["720p30", "1080p60", "1440p60"];
+                mode <=> root.quality-index;
                 upload <=> root.upload-input;
-                measured: root.measured ? root.upload-text : "";
-                quota: root.measured ? "" : root.upload-text;
+                measured: root.upload-text;
+                quota: root.quota-text;
+                quota-warn: root.quota-warn;
                 audio <=> root.stream-audio;
                 show-apps: root.show-apps;
                 apps: root.src-apps;
                 category-changed(i) => { root.source-category-changed(i); }
                 source-picked(i) => { root.source-index = i; root.source-changed(i); }
-                mode-changed(i) => { root.priority-changed(i); }
+                mode-changed(i) => { root.quality-changed(i); }
                 upload-edited(t) => { root.upload-edited(t); }
                 measure => { root.measure(); }
                 audio-toggled(on) => { root.stream-audio-toggled(on); }
