@@ -233,6 +233,9 @@ struct Alloc {
     rest: Vec<Target>,
     user: String,
     pass: String,
+    /// TURN control a full stream queue refused; TCP requests are never retransmitted
+    /// (stun-proto), so it is retried every poll, in order, before newer control.
+    held: VecDeque<Vec<u8>>,
 }
 
 fn open(t: &Target, user: &str, pass: &str, ip: std::net::IpAddr) -> Option<(TurnClient, Io, SocketAddr)> {
@@ -396,7 +399,7 @@ impl Alloc {
     fn new(t: &Target, rest: Vec<Target>, user: String, pass: String, gen: u32, ip: std::net::IpAddr) -> Option<Alloc> {
         let (client, io, local) = open(t, &user, &pass, ip)?;
         let now = Instant::now();
-        Some(Alloc { client, io, kind: t.kind, local, used: now, born: now, gen, deleted: false, failed: false, rest, user, pass })
+        Some(Alloc { client, io, kind: t.kind, local, used: now, born: now, gen, deleted: false, failed: false, rest, user, pass, held: VecDeque::new() })
     }
 
     fn transmit(&self, data: Vec<u8>, to: SocketAddr) {
@@ -593,14 +596,25 @@ impl Relays {
                 eprintln!("TURN: alocação antiga {} ({}) liberada", a.client.remote_addr(), a.kind.name());
                 return false;
             }
+            if let Io::Stream { tx, .. } = &a.io {
+                while let Some(d) = a.held.pop_front() {
+                    if let Err(TrySendError::Full((d, _))) = tx.try_send((d, None)) {
+                        a.held.push_front(d);
+                        break;
+                    }
+                }
+            }
             while let Some(t) = a.client.poll_transmit(now) {
                 match &a.io {
                     Io::Udp { sock, .. } => drop(sock.send_to(&t.data, t.to)),
-                    // Control is never dropped silently: a full queue means a stalled server, and
-                    // the TURN client retransmits its requests.
+                    // Control is never dropped: a full queue holds it for the next poll.
                     Io::Stream { tx, .. } => {
-                        if !offer(tx, (t.data.to_vec(), None)) {
+                        let d = t.data.to_vec();
+                        if !a.held.is_empty() {
+                            a.held.push_back(d);
+                        } else if let Err(TrySendError::Full((d, _))) = tx.try_send((d, None)) {
                             eprintln!("TURN: {}: fila cheia, controle adiado", a.client.remote_addr());
+                            a.held.push_back(d);
                         }
                     }
                 }
