@@ -1345,7 +1345,7 @@ pub fn run(args: &Args) {
                     let wh = a.window().window_handle();
                     let Ok(RawWindowHandle::Win32(w)) = wh.window_handle().map(|h| h.as_raw()) else { return };
                     let parent = HWND(w.hwnd.get() as _);
-                    let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), PCWSTR::null(), WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, PW as i32, PH as i32, Some(parent), None, None, None).unwrap() };
+                    let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), PCWSTR::null(), WS_CHILD | WS_DISABLED, 0, 0, PW as i32, PH as i32, Some(parent), None, None, None).unwrap() };
                     let _ = tx.send(Msg::Hwnd(h.0 as isize));
                     child_hwnd = Some(h);
                     h
