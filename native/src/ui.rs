@@ -876,19 +876,7 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
     // The GUI exe has no console: stderr goes to a log file, and its last error is the exit reason.
     let reason = std::thread::spawn(move || {
         let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("stream-p2p");
-        let _ = std::fs::create_dir_all(&dir);
-        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("native.log")).ok();
-        let mut last = None;
-        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-            let Some(line) = scrub(&line) else { continue };
-            if let Some(f) = log.as_mut() {
-                let _ = writeln!(f, "{line}");
-            }
-            if let Some(e) = line.strip_prefix("erro: ") {
-                last = Some(e.to_string());
-            }
-        }
-        last
+        record_stderr(std::io::BufReader::new(err), &dir)
     });
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
@@ -931,12 +919,31 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
     Ok(child)
 }
 
-/// A child stderr line safe to persist: no WS traffic (invites, tokens), no URLs (room codes).
-fn scrub(line: &str) -> Option<String> {
-    if line.starts_with("ws ") {
-        return None;
+/// Persist only local categories. Child stderr can contain multiline server text.
+fn record_stderr(stderr: impl BufRead, dir: &std::path::Path) -> Option<&'static str> {
+    let _ = std::fs::create_dir_all(dir);
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("native.log")).ok();
+    let mut last = None;
+    for line in stderr.lines().map_while(Result::ok) {
+        let reason = if line.starts_with("sessão encerrada:") {
+            "sessão encerrada pelo servidor"
+        } else if let Some(error) = line.strip_prefix("erro: ") {
+            match error {
+                "nenhum dispositivo Direct3D 11 disponível" => "Direct3D 11 indisponível",
+                s if s.starts_with("não foi possível capturar a tela:") => "falha na captura da tela",
+                s if s.starts_with("nem o codificador H.264 de software abriu:") => "codificador H.264 indisponível",
+                s if s.starts_with("UDP:") => "falha na conexão UDP",
+                _ => "falha na transmissão",
+            }
+        } else {
+            continue;
+        };
+        if let Some(f) = log.as_mut() {
+            let _ = writeln!(f, "{reason}");
+        }
+        last = Some(reason);
     }
-    Some(line.split(' ').map(|w| if w.contains("://") { "<url>" } else { w }).collect::<Vec<_>>().join(" "))
+    last
 }
 
 pub fn run(args: &Args) {
@@ -1638,11 +1645,18 @@ mod tests {
 }
 
 #[cfg(test)]
-mod scrub_tests {
+mod stderr_tests {
     #[test]
-    fn scrub_drops_secrets() {
-        assert_eq!(super::scrub("ws <- {\"invite\":\"x\"}"), None);
-        assert_eq!(super::scrub("erro: falhou https://s.app/#ABC123 agora").as_deref(), Some("erro: falhou <url> agora"));
-        assert_eq!(super::scrub("rede: 1.2.3.4:5 (UDP)").as_deref(), Some("rede: 1.2.3.4:5 (UDP)"));
+    fn log_persists_only_local_categories() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("stream-p2p-t02-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = "MARCADOR_FICTICIO_T02";
+        let stderr = format!("ws <- {marker}\nrede: {marker}\nerro: UDP: {marker}\nerro: {marker}\nsessão encerrada: {marker}\r\n  {marker}\n{marker}\n");
+        let reason = super::record_stderr(stderr.as_bytes(), &dir);
+        let log = std::fs::read_to_string(dir.join("native.log")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reason, Some("sessão encerrada pelo servidor"));
+        assert_eq!(log, "falha na conexão UDP\nfalha na transmissão\nsessão encerrada pelo servidor\n");
     }
 }
