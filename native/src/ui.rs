@@ -710,6 +710,7 @@ fn on_event(a: &App, m: serde_json::Value) {
             }
             SESSION.with(|ss| *ss.borrow_mut() = (s.clone(), me.into()));
             render_turn(a);
+            if a.get_presenting() && a.get_starting() { a.set_starting(false); a.set_live(true); }
             return render_people(a);
         }
         "chat" => {
@@ -863,8 +864,8 @@ fn child_callback(presenter: &ActiveChild, id: &Arc<Role>, app: &slint::Weak<App
     let _ = app.upgrade_in_event_loop(move |a| guarded(&slot, &id, || action(a)));
 }
 
-fn presenter_source_args(src: Src, voice: &str) -> Vec<String> {
-    let mut args = src.args();
+fn presenter_source_args(src: Option<Src>, voice: &str) -> Vec<String> {
+    let mut args = src.map(Src::args).unwrap_or_else(|| vec!["--lobby".into()]);
     args.extend(["--voice".into(), voice.into()]);
     args
 }
@@ -876,13 +877,13 @@ fn viewer_args<'a>(server: &'a str, code: &'a str, name: &'a str, voice: &'a str
 #[test]
 fn child_voice_args() {
     for voice in ["off", "tone", "mic"] {
-        assert_eq!(presenter_source_args(Src::Window(123), voice), ["--window", "123", "--voice", voice]);
+        assert_eq!(presenter_source_args(Some(Src::Window(123)), voice), ["--window", "123", "--voice", voice]);
         assert_eq!(viewer_args("local", "room", "viewer", voice), ["--server", "local", "--watch", "room", "--name", "viewer", "--voice", voice]);
     }
 }
 
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, voice: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: ActiveChild, id: Arc<Role>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, voice: &str, name: &str, src: Option<Src>, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: ActiveChild, id: Arc<Role>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
@@ -904,11 +905,13 @@ fn start(server: &str, audio: &str, voice: &str, name: &str, src: Src, off: &[St
             if let Some(url) = line.strip_prefix("Convite: ") {
                 let url = url.to_string();
                 child_callback(&presenter, &id, &app, move |a| {
+                    a.set_watch_code(url.rsplit("?code=").next().unwrap_or_default().into());
+                    a.set_code_shown(true);
                     a.set_invite(url.into());
                     a.set_starting(false);
-                    a.set_live(true);
+                    a.set_live(src.is_some());
                     a.set_screen("sessao".into());
-                    a.set_status("Ao vivo. Mande o convite para quem vai assistir.".into());
+                    a.set_status(if src.is_some() { "Ao vivo. Mande o convite para quem vai assistir." } else { "Sala criada. Compartilhe o convite." }.into());
                 });
             } else if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
                 child_callback(&presenter, &id, &app, move |a| on_event(&a, m));
@@ -924,8 +927,9 @@ fn start(server: &str, audio: &str, voice: &str, name: &str, src: Src, off: &[St
         child_callback(&presenter, &id, &app, move |a| {
             slot.lock().unwrap().take();
             let _ = preview.send(Msg::Stop); // child gone: the preview capture goes with it
+            let in_room = !a.get_invite().is_empty();
             a.set_invite("".into());
-            if a.get_live() || a.get_starting() {
+            if in_room || a.get_live() || a.get_starting() {
                 a.set_live(false);
                 a.set_starting(false);
                 let message = match why {
@@ -1224,6 +1228,7 @@ pub fn run(args: &Args) {
             if let Some(a) = weak.upgrade() {
                 a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
             }
+            if !weak.upgrade().is_some_and(|a| a.get_live()) { return; }
             // Live: the child swaps its capture, same session and viewers (web's "Trocar fonte").
             if let Some(stdin) = child.lock().unwrap().as_mut().filter(|(role, _)| **role == Role::Presenter).and_then(|(_, c)| c.stdin.as_mut()) {
                 let _ = tx.send(Msg::Source(s));
@@ -1246,8 +1251,26 @@ pub fn run(args: &Args) {
     {
         let (child, weak, server, audio, off, latency_idx, tx) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone(), tx.clone());
         let voice = args.voice.clone();
-        app.on_toggle(move || {
+        app.on_toggle(move |create| {
             let a = weak.upgrade().unwrap();
+            if !create && !a.get_live() && !a.get_invite().is_empty() {
+                let Some(src) = src_of(a.get_source_index()) else { return };
+                if let Some((role, c)) = child.lock().unwrap().as_mut() {
+                    if **role != Role::Presenter { return; }
+                    let mut v = src.cmd();
+                    v["cmd"] = json!("publish");
+                    v["audio"] = json!(a.get_stream_audio());
+                    v["priority"] = json!(PRIORITIES[a.get_priority_index().clamp(0, 2) as usize]);
+                    v["codec"] = json!(CODECS[a.get_codec_index().clamp(0, 4) as usize]);
+                    v["upload"] = json!(load_upload());
+                    v["latency"] = json!(LATENCIES[latency_idx.get()].0);
+                    cmd(c, v);
+                    voice_cmd(c, &a);
+                    a.set_starting(true);
+                    let _ = tx.send(Msg::Source(src));
+                }
+                return;
+            }
             let previous = child.lock().unwrap().take();
             if let Some((_, mut c)) = previous {
                 let _ = tx.send(Msg::Stop);
@@ -1261,7 +1284,7 @@ pub fn run(args: &Args) {
                     return;
                 }
             }
-            let Some(src) = src_of(a.get_source_index()) else { return };
+            let src = if create { None } else { Some(match src_of(a.get_source_index()) { Some(s) => s, None => return }) };
             let audio_arg = if a.get_stream_audio() { audio.as_str() } else { "off" };
             let lat = LATENCIES[latency_idx.get()].0;
             let id = Arc::new(Role::Presenter);
@@ -1269,7 +1292,7 @@ pub fn run(args: &Args) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.lock().unwrap() = Some((id, c));
-                    let _ = tx.send(Msg::Source(src));
+                    if let Some(s) = src { let _ = tx.send(Msg::Source(s)); }
                     a.set_starting(true);
                     a.set_status("Criando a sessão no servidor…".into());
                 }

@@ -93,6 +93,7 @@ pub struct Args {
     bench: Option<u64>,
     // Filho da janela: stdin fechado = pai morreu (inclusive à força), então encerra.
     exit_on_eof: bool,
+    lobby: bool,
     voice: String,
     voice_aec: bool,
     watch: Option<String>,
@@ -102,7 +103,7 @@ pub struct Args {
 pub const USAGE: &str = "uso: native.exe --server <url> [--watch <código>] [--ui [--render swapchain|femtovg|skia|partial] [--bench <s>]] [--name <apelido>] [--monitor <n> | --window <hwnd>] [--synth] [--audio system|tone|off] [--codec h264|h265|av1|vp9|vp8] [--profile 42e01f|42001f|4d001f] [--encoder hardware|software] [--kbps <n>] [--upload <Mbps>] [--exclude app1,app2] [--priority quality|balanced|fps] [--no-bwe] [--voice mic|tone|off] [--voice-aec on|off] [--latency auto|80|150|300]";
 
 pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: true, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, voice: "mic".into(), voice_aec: true, watch: None, latency: "auto".into() };
+    let mut a = Args { server: String::new(), name: "Transmissor".into(), monitor: None, synth: false, audio: "system".into(), profile: Profile::ConstrainedBaseline, codec: Codec::H264, software: false, kbps: DEFAULT_KBPS, upload_mbps: 50.0, window: None, exclude: None, priority: Priority::Balanced, bwe: true, ui: false, render: ui::Render::Swapchain, bench: None, exit_on_eof: false, lobby: false, voice: "mic".into(), voice_aec: true, watch: None, latency: "auto".into() };
     if let Ok(v) = std::env::var("SP2P_CODEC") {
         a.codec = Codec::parse(&v).ok_or_else(|| format!("SP2P_CODEC inválido: {v}"))?;
     }
@@ -120,6 +121,7 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> 
             }
             "--watch" => a.watch = Some(val()?),
             "--bench" => a.bench = Some(val()?.parse().map_err(|_| "--bench: segundos")?),
+            "--lobby" => a.lobby = true,
             "--synth" => a.synth = true,
             "--exit-on-stdin-eof" => a.exit_on_eof = true,
             "--audio" => a.audio = val()?.to_string(),
@@ -395,7 +397,7 @@ fn main() {
     if unsafe { windows::Win32::System::Console::GetStdHandle(windows::Win32::System::Console::STD_ERROR_HANDLE) }.map_or(true, |h| h.is_invalid() || h.0.is_null()) {
         let _ = unsafe { windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS) };
     }
-    let args = parse_args(std::env::args().skip(1)).unwrap_or_else(|e| {
+    let mut args = parse_args(std::env::args().skip(1)).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -416,6 +418,71 @@ fn main() {
         return;
     }
 
+    let signaling = ws::Ws::connect(&args.server).unwrap_or_else(|e| {
+        eprintln!("erro: {e}");
+        std::process::exit(2);
+    });
+    let device_id = device_id();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
+    let exit_on_eof = args.exit_on_eof;
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&line) {
+                if cmd_tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+        if exit_on_eof {
+            std::process::exit(0);
+        }
+    });
+
+    let mut me = String::new();
+    let mut code: Option<String> = None;
+    if args.lobby {
+        loop {
+            while let Ok(m) = signaling.rx.try_recv() {
+                match m["type"].as_str() {
+                    Some("hello") => {
+                        me = m["id"].as_str().unwrap_or_default().into();
+                        signaling.send(match &code {
+                            Some(c) => json!({"type":"join", "code":c, "name":args.name, "device":device_id}),
+                            None => json!({"type":"create", "name":args.name, "device":device_id}),
+                        });
+                    }
+                    Some("session") if code.is_none() => {
+                        if let Some(c) = m["session"]["code"].as_str() {
+                            code = Some(c.into());
+                            println!("Convite: {}", ws::invite(&args.server, c));
+                            signaling.send(json!({"type":"mic","on":false}));
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(e) = room::event(&m, &me) { println!("{e}"); }
+                if m["type"] == "ended" { return; }
+            }
+            if let Ok(v) = cmd_rx.recv_timeout(Duration::from_millis(5)) {
+                if v["cmd"] == "publish" && code.is_some() {
+                    args.window = v["window"].as_i64().filter(|h| *h != 0).map(|h| h as isize);
+                    args.monitor = v["monitor"].as_u64().map(|i| i as usize);
+                    if args.window.is_none() && args.monitor.is_none() { continue; }
+                    args.synth = false;
+                    if v["audio"] == false { args.audio = "off".into(); }
+                    if let Some(p) = v["priority"].as_str().and_then(Priority::parse) { args.priority = p; }
+                    if let Some(c) = v["codec"].as_str().and_then(Codec::parse) { args.codec = c; }
+                    if let Some(n) = v["upload"].as_f64().filter(|n| *n > 0.0) { args.upload_mbps = n; }
+                    if let Some(l) = v["latency"].as_str() { args.latency = l.into(); }
+                    break;
+                }
+                if let Some(w) = room::to_ws(&v) { signaling.send(w); }
+                if v["cmd"] == "end" { signaling.send(json!({"type":"end"})); }
+                if v["cmd"] == "settings" { signaling.send(json!({"type":"settings", "patch":v["patch"]})); }
+                if v["cmd"] == "exclude" { args.exclude = v["names"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()); }
+            }
+        }
+    }
     let (device, ctx) = d3d();
     let mut source = if args.synth {
         Source::Synth(Synth::new(MAX_W, MAX_H), Instant::now())
@@ -468,33 +535,11 @@ fn main() {
     let addr: SocketAddr = sock.local_addr().unwrap();
     eprintln!("rede: {addr} (UDP)");
 
-    let signaling = ws::Ws::connect(&args.server).unwrap_or_else(|e| {
-        eprintln!("erro: {e}");
-        std::process::exit(2);
-    });
-    let device_id = device_id();
     let turn_rx = turn::watch(args.server.clone());
     let mut relays = turn::Relays::new();
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Value>();
-    let exit_on_eof = args.exit_on_eof;
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str(&line) {
-                if cmd_tx.send(v).is_err() {
-                    break;
-                }
-            }
-        }
-        if exit_on_eof {
-            std::process::exit(0);
-        }
-    });
-
     let start = Instant::now();
     let frame_iv = Duration::from_nanos(1_000_000_000 / FPS as u64);
-    let mut me = String::new();
-    let mut code: Option<String> = None;
     let mut start_sent = false;
     let latency_json = match args.latency.as_str() {
         "80" => json!(80),
@@ -503,6 +548,13 @@ fn main() {
         _ => json!("auto"),
     };
     let start_msg = |src: &str| json!({"type": "startStream", "mode": MODE, "uploadKbps": args.upload_mbps * 1000.0, "audio": args.audio != "off", "source": src, "latency": latency_json});
+    if args.lobby {
+        signaling.send(start_msg(src_kind));
+        signaling.send(json!({"type":"mic", "on":vc.mic}));
+        start_sent = true;
+        if let Some(n) = &notice { println!("Aviso: {n}"); }
+        if no_gpu { println!("Aviso: {NO_GPU}"); }
+    }
     // Paused (web video.setPaused): black frames on the same track, no renegotiation.
     let mut paused = false;
     let black_tex = |w: u32, h: u32| {

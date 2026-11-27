@@ -54,7 +54,7 @@ export component App inherits Window {
     in-out property <string> join-status;
     in property <string> status;
     callback source-changed(int);
-    callback toggle();
+    callback toggle(bool);
     // Voice (slice 6), same keys as the web: V push-to-talk (held), M mic, D deafen.
     in-out property <bool> mic-on: true;
     in-out property <bool> deaf;
@@ -159,7 +159,7 @@ export component App inherits Window {
             if (e.text == "d" || e.text == "D") { root.deaf = !root.deaf; root.voice-changed(); return accept; }
             if (root.screen == "sessao" && (e.text == "f" || e.text == "F")) { root.fullscreen(); return accept; }
             if (root.screen == "sessao" && (e.text == "p" || e.text == "P") && root.presenting) { root.act("pause", ""); return accept; }
-            if (root.screen == "sessao" && (e.text == "t" || e.text == "T") && root.live) { root.toggle(); return accept; }
+            if (root.screen == "sessao" && (e.text == "t" || e.text == "T") && root.live) { root.toggle(false); return accept; }
             if (root.screen == "sessao" && (e.text == "i" || e.text == "I")) { root.copy-invite(); return accept; }
             if (root.screen == "sessao" && e.text == ",") { root.drawer = "ajustes"; return accept; }
             reject
@@ -176,7 +176,7 @@ export component App inherits Window {
             show-download: false;
             create-name <=> root.name;
             home-code <=> root.watch-code;
-            create(n) => { root.name = n; root.screen = "sessao"; }
+            create(n) => { root.name = n; root.watch-code = ""; root.screen = "sessao"; root.toggle(true); }
             join(c, v) => { root.watch-code = c; root.mic-on = v == 0; root.screen = "entrar"; }
         }
         if root.screen == "entrar": JoinScreen {
@@ -195,7 +195,7 @@ export component App inherits Window {
                 width: 100%; height: 100%;
                 state: root.paused ? "pausado" : root.starting ? "conectando" : root.has-video || root.live ? "tocando" : root.turn-label == "Transmitir agora" ? "sua-vez" : "livre";
                 side-open: root.tab != "";
-                stream-clicked => { root.setup = true; }
+                stream-clicked => { if !root.starting { root.setup = true; } }
             }
             // Prévia local (WGC) e vídeo recebido, object-fit contain no palco.
             Image { width: 100%; height: 100%; source: root.video; image-fit: contain; visible: root.has-video; }
@@ -236,11 +236,11 @@ export component App inherits Window {
                 paused: root.paused;
                 audio <=> root.stream-audio;
                 minimize => { root.chip = true; }
-                source => { root.setup = true; }
+                source => { if !root.starting { root.setup = true; } }
                 mode-changed(i) => { root.priority-index = i; root.priority-changed(i); }
                 audio-toggled(on) => { root.stream-audio-toggled(on); }
                 pause => { root.act("pause", ""); }
-                stop => { root.toggle(); }
+                stop => { root.toggle(false); }
                 pass => { root.passing = true; }
             }
             if root.presenting && root.chip: PresenterChip { x: Tokens.edge; y: Tokens.top-panels; expand => { root.chip = false; } }
@@ -270,7 +270,7 @@ export component App inherits Window {
                 mic-clicked => { root.mic-on = !root.mic-on; root.voice-changed(); }
                 deafen-clicked => { root.deaf = !root.deaf; root.voice-changed(); }
                 volume => { root.drawer = "volume"; }
-                stream-clicked => { if root.turn-action == "startStream" { root.setup = true; } else { root.act(root.turn-action, ""); } }
+                stream-clicked => { if root.turn-action == "startStream" { if !root.starting { root.setup = true; } } else { root.act(root.turn-action, ""); } }
                 fullscreen => { root.fullscreen(); }
                 leave => { root.leave(); }
             }
@@ -348,7 +348,7 @@ export component App inherits Window {
                 measure => { root.measure(); }
                 audio-toggled(on) => { root.stream-audio-toggled(on); }
                 app-toggled(i, on) => { root.app-toggled(root.apps[i].name, on); }
-                start => { root.setup = false; if !root.live && !root.starting { root.toggle(); } }
+                start => { root.setup = false; if !root.live && !root.starting { root.toggle(false); } }
                 close => { root.setup = false; }
             }
         }

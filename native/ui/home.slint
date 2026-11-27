@@ -71,7 +71,7 @@ export component HomeScreen inherits Rectangle {
             FieldError { x: 23px; y: 137px; width: 480px; visible: root.create-error != ""; text: root.create-error; }
             Button {
                 x: 23px; y: root.create-error == "" ? 143px : 176px; width: 119px;
-                text: "Criar sala"; kind: "primary"; size: "big";
+                text: "Transmitir"; kind: "primary"; size: "big";
                 clicked => { root.create(root.create-name); }
             }
             if root.show-download: Button {

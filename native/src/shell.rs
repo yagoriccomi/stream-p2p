@@ -245,8 +245,9 @@ fn remote(app: &App, r: Remote) {
                 }
             }
         }
-        Remote::StopStream | Remote::Leave if app.get_live() || app.get_starting() => app.invoke_toggle(),
-        Remote::StopStream | Remote::Leave => {}
+        Remote::Leave => app.invoke_leave(),
+        Remote::StopStream if app.get_live() => app.invoke_toggle(false),
+        Remote::StopStream => {}
         Remote::Mute => crate::ui::toggle_mic(app),
         Remote::CopyInvite => {
             let invite = app.get_invite();
