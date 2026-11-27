@@ -1302,14 +1302,11 @@ pub fn run(args: &Args) {
     // The active slot also guards callbacks queued before leave or restart.
     {
         let (child, weak, server, tx) = (child.clone(), app.as_weak(), args.server.clone(), tx.clone());
+        let voice = args.voice.clone();
         app.on_watch(move || {
             let a = weak.upgrade().unwrap();
             let raw = a.get_watch_code().to_string();
             let code = raw.trim().rsplit("code=").next().unwrap_or_default().split(['&', '#']).next().unwrap_or_default().to_string();
-            if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                a.set_status("Cole o código da sessão (ou o link do convite).".into());
-                return;
-            }
             if let Some((_, mut c)) = child.lock().unwrap().take() {
                 let _ = tx.send(Msg::Stop);
                 a.set_live(false);
@@ -1318,8 +1315,12 @@ pub fn run(args: &Args) {
                 let _ = c.kill();
                 let _ = c.wait();
             }
+            if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                a.set_join_status("Cole o código da sessão (ou o link do convite).".into());
+                return;
+            }
             let exe = std::env::current_exe().unwrap_or_else(|_| "native.exe".into());
-            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim()]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim(), "--voice", &voice]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
                 Ok(mut c) => {
                     cmd(&mut c, json!({"cmd": "streamAudio", "volume": a.get_stream_volume() / 100.0, "muted": a.get_stream_muted()}));
                     voice_cmd(&mut c, &a);
@@ -1328,21 +1329,39 @@ pub fn run(args: &Args) {
                     *child.lock().unwrap() = Some((id.clone(), c));
                     let (slot, weak) = (child.clone(), weak.clone());
                     std::thread::spawn(move || {
+                        let mut joined = false;
+                        let mut rejected = false;
                         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                            if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
-                                child_callback(&slot, &id, &weak, move |a| on_event(&a, m));
+                            if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str::<serde_json::Value>) {
+                                let enter = !joined && m["type"] == "session";
+                                joined |= enter;
+                                let reject = m["type"] == "error" && m["op"] == "join";
+                                rejected |= reject;
+                                child_callback(&slot, &id, &weak, move |a| {
+                                    if enter {
+                                        a.set_join_status("".into());
+                                        a.set_screen("sessao".into());
+                                    } else if reject {
+                                        a.set_join_status(m["reason"].as_str().unwrap_or("Entrada recusada.").into());
+                                    }
+                                    on_event(&a, m);
+                                });
                             }
                         }
                         let done = slot.clone();
                         child_callback(&slot, &id, &weak, move |a| {
                             done.lock().unwrap().take();
-                            a.set_screen("home".into());
-                            a.set_status("Espectador encerrado.".into());
+                            if joined {
+                                a.set_screen("home".into());
+                                a.set_status("Espectador encerrado.".into());
+                            } else if !rejected {
+                                a.set_join_status("O espectador encerrou antes de entrar na sala.".into());
+                            }
                         });
                     });
-                    a.set_status(format!("Abrindo a sessão {code} numa janela própria…").into());
+                    a.set_join_status(format!("Abrindo a sessão {code} numa janela própria…").into());
                 }
-                Err(e) => a.set_status(format!("Não deu para assistir: {e}").into()),
+                Err(e) => a.set_join_status(format!("Não deu para assistir: {e}").into()),
             }
         });
     }

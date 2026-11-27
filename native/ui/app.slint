@@ -51,6 +51,7 @@ export component App inherits Window {
     in property <bool> live;
     in property <bool> starting;
     in property <string> invite;
+    in-out property <string> join-status;
     in property <string> status;
     callback source-changed(int);
     callback toggle();
@@ -182,8 +183,9 @@ export component App inherits Window {
             width: root.width; height: root.height;
             code <=> root.watch-code;
             name <=> root.name;
-            join(c, n, v) => { root.watch-code = c; root.name = n; root.mic-on = v == 0; root.voice-changed(); root.watch(); root.screen = "sessao"; }
-            back => { root.screen = "home"; }
+            feedback: root.join-status;
+            join(c, n, v) => { root.watch-code = c; root.name = n; root.mic-on = v == 0; root.watch(); }
+            back => { root.leave(); root.join-status = ""; }
         }
 
         // Sessão: instanciada sempre (visible), para `preview` manter a posição da swapchain.

@@ -128,6 +128,7 @@ export component JoinScreen inherits Rectangle {
     in-out property <string> name;
     in-out property <bool> code-shown;
     in-out property <int> voice; // 0 falar, 1 só ouvir
+    in property <string> feedback;
     callback join(string, string, int);
     callback back;
     Glow { width: 100%; height: 100%; }
@@ -147,7 +148,7 @@ export component JoinScreen inherits Rectangle {
             Icon { x: 23px; y: 260px; source: Icons.info; size: "sm"; color: Tokens.violet-text; }
             Text {
                 x: 49px; y: 259px; width: 448px; wrap: word-wrap;
-                text: "Veio pelo bot do Discord? Seu nome já vem preenchido. Dá pra trocar depois.";
+                text: root.feedback != "" ? root.feedback : "Veio pelo bot do Discord? Seu nome já vem preenchido. Dá pra trocar depois.";
                 font-size: 13px; color: Tokens.muted;
             }
             Kicker { x: 23px; y: 310px; text: "NA CONVERSA, VOCÊ QUER…"; }
