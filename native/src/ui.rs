@@ -739,15 +739,19 @@ fn on_event(a: &App, m: serde_json::Value) {
             Some("notice") => MB_ICONINFORMATION,
             _ => return,
         };
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let window = a.window().window_handle();
-        let parent = match window.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::Win32(w)) => Some(HWND(w.hwnd.get() as _)),
-            _ => None,
-        };
-        let text: Vec<u16> = t.encode_utf16().chain([0]).collect();
-        unsafe { MessageBoxW(parent, PCWSTR(text.as_ptr()), windows::core::w!("Stream P2P"), MB_OK | icon) };
+        show_feedback(a, &t, icon);
     }
+}
+
+fn show_feedback(a: &App, t: &str, icon: MESSAGEBOX_STYLE) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = a.window().window_handle();
+    let parent = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => Some(HWND(w.hwnd.get() as _)),
+        _ => None,
+    };
+    let text: Vec<u16> = t.encode_utf16().chain([0]).collect();
+    unsafe { MessageBoxW(parent, PCWSTR(text.as_ptr()), windows::core::w!("Stream P2P"), MB_OK | icon) };
 }
 
 /// web/stream.js PRIORITIES, in the ComboBox order; saved by name, balanced when unknown.
@@ -843,8 +847,21 @@ fn priority_index(saved: &str) -> i32 {
     PRIORITIES.iter().position(|p| *p == saved.trim()).unwrap_or(1) as i32
 }
 
+type Presenter = Arc<Mutex<Option<(Arc<()>, Child)>>>;
+
+fn guarded<T>(slot: &Mutex<Option<(Arc<()>, T)>>, id: &Arc<()>, action: impl FnOnce()) {
+    // Only the UI thread changes the slot. Release the lock before calling Slint.
+    let current = slot.lock().unwrap().as_ref().is_some_and(|(active, _)| Arc::ptr_eq(active, id));
+    if current { action(); }
+}
+
+fn presenter_callback(presenter: &Presenter, id: &Arc<()>, app: &slint::Weak<App>, action: impl FnOnce(App) + Send + 'static) {
+    let (slot, id) = (presenter.clone(), id.clone());
+    let _ = app.upgrade_in_event_loop(move |a| guarded(&slot, &id, || action(a)));
+}
+
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: Presenter, id: Arc<()>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
@@ -853,13 +870,19 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
     a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into(), "--latency".into(), latency.into()]);
     a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(src.args());
-    let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    // The GUI exe has no console: stderr goes to a log file, and its last error is the exit reason.
+    let reason = std::thread::spawn(move || {
+        let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("stream-p2p");
+        record_stderr(std::io::BufReader::new(err), &dir)
+    });
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(url) = line.strip_prefix("Convite: ") {
                 let url = url.to_string();
-                let _ = app.upgrade_in_event_loop(move |a| {
+                presenter_callback(&presenter, &id, &app, move |a| {
                     a.set_invite(url.into());
                     a.set_starting(false);
                     a.set_live(true);
@@ -867,24 +890,60 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
                     a.set_status("Ao vivo. Mande o convite para quem vai assistir.".into());
                 });
             } else if let Some(Ok(m)) = line.strip_prefix("Evento: ").map(serde_json::from_str) {
-                let _ = app.upgrade_in_event_loop(move |a| on_event(&a, m));
+                presenter_callback(&presenter, &id, &app, move |a| on_event(&a, m));
             } else if let Some(n) = line.strip_prefix("Aviso: ") {
                 let n = n.to_string();
                 // Stacked under the current status, so a second notice does not hide the first.
-                let _ = app.upgrade_in_event_loop(move |a| a.set_status(format!("{}
+                presenter_callback(&presenter, &id, &app, move |a| a.set_status(format!("{}
 {n}", a.get_status()).into()));
             }
         }
-        let _ = preview.send(Msg::Stop); // child gone: the preview capture goes with it
-        let _ = app.upgrade_in_event_loop(|a| {
+        let slot = presenter.clone();
+        let why = reason.join().ok().flatten();
+        presenter_callback(&presenter, &id, &app, move |a| {
+            slot.lock().unwrap().take();
+            let _ = preview.send(Msg::Stop); // child gone: the preview capture goes with it
+            a.set_invite("".into());
             if a.get_live() || a.get_starting() {
                 a.set_live(false);
                 a.set_starting(false);
-                a.set_status("A transmissão parou. Veja o motivo no registro (stderr).".into());
+                let message = match why {
+                    Some(e) => format!("A transmissão parou: {e}"),
+                    None => r"A transmissão parou. Veja o motivo em %LOCALAPPDATA%\stream-p2p\native.log.".into(),
+                };
+                a.set_status(message.as_str().into());
+                show_feedback(&a, &message, MB_ICONERROR);
             }
         });
     });
     Ok(child)
+}
+
+/// Persist only local categories. Child stderr can contain multiline server text.
+fn record_stderr(stderr: impl BufRead, dir: &std::path::Path) -> Option<&'static str> {
+    let _ = std::fs::create_dir_all(dir);
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("native.log")).ok();
+    let mut last = None;
+    for line in stderr.lines().map_while(Result::ok) {
+        let reason = if line.starts_with("sessão encerrada:") {
+            "sessão encerrada pelo servidor"
+        } else if let Some(error) = line.strip_prefix("erro: ") {
+            match error {
+                "nenhum dispositivo Direct3D 11 disponível" => "Direct3D 11 indisponível",
+                s if s.starts_with("não foi possível capturar a tela:") => "falha na captura da tela",
+                s if s.starts_with("nem o codificador H.264 de software abriu:") => "codificador H.264 indisponível",
+                s if s.starts_with("UDP:") => "falha na conexão UDP",
+                _ => "falha na transmissão",
+            }
+        } else {
+            continue;
+        };
+        if let Some(f) = log.as_mut() {
+            let _ = writeln!(f, "{reason}");
+        }
+        last = Some(reason);
+    }
+    last
 }
 
 pub fn run(args: &Args) {
@@ -1018,7 +1077,7 @@ pub fn run(args: &Args) {
         move |i: i32| filtered_sources.borrow().get(i.max(0) as usize).map(|(s, _)| *s)
     };
     // Preview capture starts only with the stream (toggle), never on the picker.
-    let child: std::rc::Rc<std::cell::RefCell<Option<Child>>> = Default::default();
+    let child: Presenter = Default::default();
 
     // "Áudio da tela inteira": apps with sound or mic now, polled every 2 s while a monitor is
     // picked (a window is its program alone). A switch saves the choice and, live, tells the child.
@@ -1051,7 +1110,7 @@ pub fn run(args: &Args) {
             let path = audio_off_path();
             let _ = std::fs::create_dir_all(path.parent().unwrap());
             let _ = std::fs::write(&path, off.join("\n"));
-            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+            if let Some(stdin) = child.lock().unwrap().as_mut().and_then(|(_, c)| c.stdin.as_mut()) {
                 let _ = writeln!(stdin, "{}", json!({"cmd": "exclude", "names": *off}));
             }
             if let Some(a) = weak.upgrade() {
@@ -1103,7 +1162,7 @@ pub fn run(args: &Args) {
             if let Some(a) = weak.upgrade() {
                 a.set_latency_label(label.into());
             }
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 cmd(c, json!({"cmd": "setLatency", "latency": val}));
             }
         });
@@ -1116,7 +1175,7 @@ pub fn run(args: &Args) {
             let path = priority_path();
             let _ = std::fs::create_dir_all(path.parent().unwrap());
             let _ = std::fs::write(&path, p);
-            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+            if let Some(stdin) = child.lock().unwrap().as_mut().and_then(|(_, c)| c.stdin.as_mut()) {
                 let _ = writeln!(stdin, "{}", json!({"cmd": "priority", "value": p}));
             }
         });
@@ -1145,7 +1204,7 @@ pub fn run(args: &Args) {
                 a.set_show_apps(audio_list && matches!(s, Src::Monitor(_)));
             }
             // Live: the child swaps its capture, same session and viewers (web's "Trocar fonte").
-            if let Some(stdin) = child.borrow_mut().as_mut().and_then(|c| c.stdin.as_mut()) {
+            if let Some(stdin) = child.lock().unwrap().as_mut().and_then(|(_, c)| c.stdin.as_mut()) {
                 let _ = tx.send(Msg::Source(s));
                 if writeln!(stdin, "{}", s.cmd()).is_ok() {
                     if let Some(a) = weak.upgrade() {
@@ -1158,7 +1217,7 @@ pub fn run(args: &Args) {
     {
         let child = child.clone();
         app.on_stream_audio_toggled(move |on| {
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 cmd(c, json!({"cmd": "streamAudio", "on": on}));
             }
         });
@@ -1167,23 +1226,27 @@ pub fn run(args: &Args) {
         let (child, weak, server, audio, off, latency_idx, tx) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone(), tx.clone());
         app.on_toggle(move || {
             let a = weak.upgrade().unwrap();
-            if let Some(mut c) = child.borrow_mut().take() {
+            let previous = child.lock().unwrap().take();
+            if let Some((_, mut c)) = previous {
                 let _ = tx.send(Msg::Stop);
                 let _ = c.kill();
                 let _ = c.wait();
-                a.set_live(false);
-                a.set_starting(false);
-                a.set_invite("".into());
-                a.set_status("Transmissão encerrada.".into());
-                return;
+                if a.get_live() || a.get_starting() {
+                    a.set_live(false);
+                    a.set_starting(false);
+                    a.set_invite("".into());
+                    a.set_status("Transmissão encerrada.".into());
+                    return;
+                }
             }
             let Some(src) = src_of(a.get_source_index()) else { return };
             let audio_arg = if a.get_stream_audio() { audio.as_str() } else { "off" };
             let lat = LATENCIES[latency_idx.get()].0;
-            match start(&server, audio_arg, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone()) {
+            let id = Arc::new(());
+            match start(&server, audio_arg, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone(), child.clone(), id.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
-                    *child.borrow_mut() = Some(c);
+                    *child.lock().unwrap() = Some((id, c));
                     let _ = tx.send(Msg::Source(src));
                     a.set_starting(true);
                     a.set_status("Criando a sessão no servidor…".into());
@@ -1196,7 +1259,7 @@ pub fn run(args: &Args) {
     {
         let (child, weak) = (child.clone(), app.as_weak());
         app.on_voice_changed(move || {
-            if let (Some(c), Some(a)) = (child.borrow_mut().as_mut(), weak.upgrade()) {
+            if let (Some((_, c)), Some(a)) = (child.lock().unwrap().as_mut(), weak.upgrade()) {
                 voice_cmd(c, &a);
             }
         });
@@ -1217,7 +1280,7 @@ pub fn run(args: &Args) {
                 next_label.clone()
             });
             a.set_mic_device(label.into());
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 voice_cmd(c, &a);
             }
         });
@@ -1227,7 +1290,7 @@ pub fn run(args: &Args) {
         app.on_mic_gain_changed(move |v| {
             let Some(a) = weak.upgrade() else { return };
             a.set_mic_gain(v);
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 voice_cmd(c, &a);
             }
         });
@@ -1282,7 +1345,7 @@ pub fn run(args: &Args) {
             let mut patch = serde_json::Map::new();
             patch.insert(k.to_string(), json!(v));
             let payload = json!({"cmd": "settings", "patch": patch});
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 cmd(c, payload);
             } else if let Some(c) = viewer.borrow_mut().as_mut() {
                 cmd(c, payload);
@@ -1293,7 +1356,7 @@ pub fn run(args: &Args) {
         let (child, viewer) = (child.clone(), viewer.clone());
         app.on_end_all(move || {
             let payload = json!({"cmd": "end"});
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 cmd(c, payload);
             } else if let Some(c) = viewer.borrow_mut().as_mut() {
                 cmd(c, payload);
@@ -1313,15 +1376,23 @@ pub fn run(args: &Args) {
         }
     } });
     app.on_fullscreen({ let w = app.as_weak(); move || if let Some(a) = w.upgrade() { a.window().set_fullscreen(!a.window().is_fullscreen()) } });
-    app.on_leave({ let w = app.as_weak(); move || if let Some(a) = w.upgrade() {
-        if a.get_live() { a.invoke_toggle(); }
+    app.on_leave({ let (child, tx, w) = (child.clone(), tx.clone(), app.as_weak()); move || if let Some(a) = w.upgrade() {
+        let previous = child.lock().unwrap().take();
+        if let Some((_, mut c)) = previous {
+            let _ = tx.send(Msg::Stop);
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        a.set_live(false);
+        a.set_starting(false);
+        a.set_invite("".into());
         a.set_screen("home".into());
     } });
     {
         let child = child.clone();
         app.on_volume(move |id, v| {
             VOLS.with(|m| m.borrow_mut().insert(id.to_string(), v));
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 cmd(c, json!({"cmd": "voice", "volume": {"id": id.as_str(), "v": v}}));
             }
         });
@@ -1329,8 +1400,8 @@ pub fn run(args: &Args) {
     {
         let (child, weak) = (child.clone(), app.as_weak());
         app.on_send_chat(move || {
-            let (mut c, Some(a)) = (child.borrow_mut(), weak.upgrade()) else { return };
-            if let (Some(c), false) = (c.as_mut(), a.get_draft().trim().is_empty()) {
+            let (mut c, Some(a)) = (child.lock().unwrap(), weak.upgrade()) else { return };
+            if let (Some((_, c)), false) = (c.as_mut(), a.get_draft().trim().is_empty()) {
                 cmd(c, json!({"cmd": "chat", "text": a.get_draft().as_str()}));
                 a.set_draft("".into());
             }
@@ -1339,8 +1410,8 @@ pub fn run(args: &Args) {
     {
         let (child, weak) = (child.clone(), app.as_weak());
         app.on_rename(move || {
-            let (mut c, Some(a)) = (child.borrow_mut(), weak.upgrade()) else { return };
-            if let Some(c) = c.as_mut() {
+            let (mut c, Some(a)) = (child.lock().unwrap(), weak.upgrade()) else { return };
+            if let Some((_, c)) = c.as_mut() {
                 cmd(c, json!({"cmd": "rename", "name": a.get_new_name().as_str()}));
                 a.set_new_name("".into());
             }
@@ -1349,7 +1420,7 @@ pub fn run(args: &Args) {
     {
         let child = child.clone();
         app.on_act(move |action, id| {
-            if let Some(c) = child.borrow_mut().as_mut() {
+            if let Some((_, c)) = child.lock().unwrap().as_mut() {
                 let v = match action.as_str() {
                     "passTurn" | "declineRequest" => json!({"cmd": action.as_str(), "id": id.as_str()}),
                     "requestTurn" | "cancelRequest" | "startStream" => json!({"cmd": action.as_str()}),
@@ -1440,11 +1511,9 @@ pub fn run(args: &Args) {
     let _shell = crate::shell::attach(&app);
     app.run().unwrap();
     crate::shell::detach();
-    for c in [&child, &viewer] {
-        if let Some(mut c) = c.borrow_mut().take() {
+    for mut c in [child.lock().unwrap().take().map(|(_, c)| c), viewer.borrow_mut().take()].into_iter().flatten() {
             let _ = c.kill();
             let _ = c.wait();
-        }
     }
     std::process::exit(0); // the capture thread and WGC callbacks die with the process
 }
@@ -1452,6 +1521,20 @@ pub fn run(args: &Args) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_callbacks_cannot_touch_a_replacement() {
+        let old = Arc::new(());
+        let slot = Mutex::new(Some((old.clone(), 1)));
+        let delayed = || guarded(&slot, &old, || panic!("stale callback"));
+        slot.lock().unwrap().take(); // stop or leave, before the UI drains its queue
+        delayed();
+        let new = Arc::new(());
+        *slot.lock().unwrap() = Some((new.clone(), 2));
+        delayed();
+        guarded(&slot, &new, || { assert_eq!(slot.lock().unwrap().take().unwrap().1, 2); });
+        assert!(slot.lock().unwrap().is_none()); // exit leaves the first retry free to start
+    }
 
     #[test]
     fn codecs_parse() {
@@ -1558,5 +1641,22 @@ mod tests {
         assert_eq!(next_latency(2), 3);
         assert_eq!(next_latency(3), 0);
         assert_eq!(LATENCIES.map(|(v, _)| v), ["auto", "80", "150", "300"]);
+    }
+}
+
+#[cfg(test)]
+mod stderr_tests {
+    #[test]
+    fn log_persists_only_local_categories() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("stream-p2p-t02-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = "MARCADOR_FICTICIO_T02";
+        let stderr = format!("ws <- {marker}\nrede: {marker}\nerro: UDP: {marker}\nerro: {marker}\nsessão encerrada: {marker}\r\n  {marker}\n{marker}\n");
+        let reason = super::record_stderr(stderr.as_bytes(), &dir);
+        let log = std::fs::read_to_string(dir.join("native.log")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reason, Some("sessão encerrada pelo servidor"));
+        assert_eq!(log, "falha na conexão UDP\nfalha na transmissão\nsessão encerrada pelo servidor\n");
     }
 }
