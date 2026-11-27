@@ -931,6 +931,23 @@ pub fn run(args: &Args) {
     if args.bench.is_some() {
         app.set_screen("sessao".into()); // the bench measures the preview
     }
+    // Dev hook for screenshots: SP2P_UI="screen=sessao,live,presenting,owner,drawer=volume,tab=people,setup,menu=0,confirm=kick".
+    for kv in std::env::var("SP2P_UI").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        match k {
+            "screen" => app.set_screen(v.into()),
+            "live" => app.set_live(true),
+            "presenting" => app.set_presenting(true),
+            "owner" => app.set_is_owner(true),
+            "drawer" => app.set_drawer(v.into()),
+            "tab" => app.set_tab(v.into()),
+            "setup" => app.set_setup(true),
+            "chip" => app.set_chip(true),
+            "menu" => app.set_menu_for(v.parse().unwrap_or(0)),
+            "confirm" => app.set_confirm(v.into()),
+            _ => eprintln!("SP2P_UI: chave desconhecida {k}"),
+        }
+    }
     // Output and input lists re-read every 3 s so a device plugged in later shows up; selection kept by id.
     let set_outs = {
         let app = app.as_weak();

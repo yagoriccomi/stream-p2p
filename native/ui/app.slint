@@ -136,14 +136,14 @@ export component App inherits Window {
     out property <length> preview-x: preview.absolute-position.x;
     out property <length> preview-y: preview.absolute-position.y;
 
-    property <string> tab: "chat";   // painel lateral: "chat" | "people" | "metrics" | "" (fechado)
-    property <string> drawer;        // "" | "volume" | "ajustes"
-    property <bool> setup;           // dlg-setup (Transmitir / Trocar fonte)
-    property <bool> chip;            // painel do apresentador recolhido
-    property <bool> code-shown;
-    property <int> menu-for: -1;     // pessoa com o menu de contexto aberto
-    property <string> confirm;       // "kick" | "ban" | "transferOwner" à espera de confirmação
-    property <string> confirm-id;
+    in-out property <string> tab: "chat";   // painel lateral: "chat" | "people" | "metrics" | "" (fechado)
+    in-out property <string> drawer;        // "" | "volume" | "ajustes"
+    in-out property <bool> setup;           // dlg-setup (Transmitir / Trocar fonte)
+    in-out property <bool> chip;            // painel do apresentador recolhido
+    in-out property <bool> code-shown;
+    in-out property <int> menu-for: -1;     // pessoa com o menu de contexto aberto
+    in-out property <string> confirm;       // "kick" | "ban" | "transferOwner" à espera de confirmação
+    in-out property <string> confirm-id;
     property <bool> renaming;
     property <bool> passing;
     property <[string]> codecs: ["H.264", "H.265", "AV1", "VP9", "VP8"];
