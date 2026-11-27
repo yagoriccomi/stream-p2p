@@ -863,8 +863,26 @@ fn child_callback(presenter: &ActiveChild, id: &Arc<Role>, app: &slint::Weak<App
     let _ = app.upgrade_in_event_loop(move |a| guarded(&slot, &id, || action(a)));
 }
 
+fn presenter_source_args(src: Src, voice: &str) -> Vec<String> {
+    let mut args = src.args();
+    args.extend(["--voice".into(), voice.into()]);
+    args
+}
+
+fn viewer_args<'a>(server: &'a str, code: &'a str, name: &'a str, voice: &'a str) -> [&'a str; 8] {
+    ["--server", server, "--watch", code, "--name", name, "--voice", voice]
+}
+
+#[test]
+fn child_voice_args() {
+    for voice in ["off", "tone", "mic"] {
+        assert_eq!(presenter_source_args(Src::Window(123), voice), ["--window", "123", "--voice", voice]);
+        assert_eq!(viewer_args("local", "room", "viewer", voice), ["--server", "local", "--watch", "room", "--name", "viewer", "--voice", voice]);
+    }
+}
+
 /// The presenter (slice 1a) as a child process; its first stdout line is the invite.
-fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: ActiveChild, id: Arc<Role>) -> std::io::Result<Child> {
+fn start(server: &str, audio: &str, voice: &str, name: &str, src: Src, off: &[String], priority: &str, codec: &str, latency: &str, app: slint::Weak<App>, preview: Sender<Msg>, presenter: ActiveChild, id: Arc<Role>) -> std::io::Result<Child> {
     // Never measured: the presenter's 50 Mbps default, as the web before its first measurement.
     let upload = load_upload().map(|m| m.to_string());
     let name = if name.is_empty() { "Transmissor" } else { name };
@@ -872,7 +890,7 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
     a.extend(["--exclude".to_string(), off.join(",")]); // app by app from the start, so a switch applies live
     a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into(), "--latency".into(), latency.into()]);
     a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
-    a.extend(src.args());
+    a.extend(presenter_source_args(src, voice));
     let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -1227,6 +1245,7 @@ pub fn run(args: &Args) {
     }
     {
         let (child, weak, server, audio, off, latency_idx, tx) = (child.clone(), app.as_weak(), args.server.clone(), args.audio.clone(), off.clone(), latency_idx.clone(), tx.clone());
+        let voice = args.voice.clone();
         app.on_toggle(move || {
             let a = weak.upgrade().unwrap();
             let previous = child.lock().unwrap().take();
@@ -1246,7 +1265,7 @@ pub fn run(args: &Args) {
             let audio_arg = if a.get_stream_audio() { audio.as_str() } else { "off" };
             let lat = LATENCIES[latency_idx.get()].0;
             let id = Arc::new(Role::Presenter);
-            match start(&server, audio_arg, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone(), child.clone(), id.clone()) {
+            match start(&server, audio_arg, &voice, a.get_name().trim(), src, &off.borrow(), PRIORITIES[a.get_priority_index().clamp(0, 2) as usize], CODECS[a.get_codec_index().clamp(0, 4) as usize], lat, weak.clone(), tx.clone(), child.clone(), id.clone()) {
                 Ok(mut c) => {
                     voice_cmd(&mut c, &a);
                     *child.lock().unwrap() = Some((id, c));
@@ -1320,7 +1339,7 @@ pub fn run(args: &Args) {
                 return;
             }
             let exe = std::env::current_exe().unwrap_or_else(|_| "native.exe".into());
-            match std::process::Command::new(exe).args(["--server", &server, "--watch", &code, "--name", a.get_name().trim(), "--voice", &voice]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+            match std::process::Command::new(exe).args(viewer_args(&server, &code, a.get_name().trim(), &voice)).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
                 Ok(mut c) => {
                     cmd(&mut c, json!({"cmd": "streamAudio", "volume": a.get_stream_volume() / 100.0, "muted": a.get_stream_muted()}));
                     voice_cmd(&mut c, &a);
