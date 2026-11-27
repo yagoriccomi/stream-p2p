@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -29,10 +29,25 @@ const ALLOC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Media frames waiting this long for a TCP/TLS write are dropped, as a full UDP buffer would:
 /// without it a slow server (or busy machine) grows an unbounded backlog, seconds of latency.
 const STALE: Duration = Duration::from_millis(250);
-/// Datagrams dropped by STALE, all TCP/TLS allocations (stats "turn.stale").
+/// Datagrams dropped by STALE or a full QUEUE, all allocations (stats "turn.stale").
 pub static STALE_DROPS: AtomicU64 = AtomicU64::new(0);
 /// Test hook: transports blocked until {"cmd":"heal"}, one bit per Kind (see fail_mask).
 pub static FAIL: AtomicU8 = AtomicU8::new(0);
+/// Bound of every per-allocation queue (frames): ~1.5 MB of 1200-byte datagrams, about
+/// 1.5 s at 8 Mbps. Past it media is dropped (as a full UDP buffer), never the main loop blocked.
+const QUEUE: usize = 1024;
+
+/// Non-blocking enqueue: false (and counted in STALE_DROPS) when the queue is full or closed.
+fn offer<T>(tx: &SyncSender<T>, item: T) -> bool {
+    match tx.try_send(item) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            STALE_DROPS.fetch_add(1, Relaxed);
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
 
 /// SP2P_TURN_FAIL: "all" or a list like "udp,tcp" (e2e --relay-tls forces TLS this way).
 pub fn fail_mask(v: &str) -> u8 {
@@ -198,9 +213,9 @@ pub fn watch(server: String) -> Receiver<Vec<Server>> {
 }
 
 enum Io {
-    Udp { sock: UdpSocket, paced: Sender<(Vec<u8>, SocketAddr)> },
+    Udp { sock: UdpSocket, paced: SyncSender<(Vec<u8>, SocketAddr)> },
     /// TCP or TLS byte stream run by a thread (stream()); a closed channel means it died.
-    Stream { tx: Sender<Frame>, rx: Receiver<Vec<u8>>, paced: Sender<(Vec<u8>, SocketAddr)> },
+    Stream { tx: SyncSender<Frame>, rx: Receiver<Vec<u8>>, paced: SyncSender<(Vec<u8>, SocketAddr)> },
 }
 
 struct Alloc {
@@ -264,9 +279,10 @@ fn open(t: &Target, user: &str, pass: &str, ip: std::net::IpAddr) -> Option<(Tur
 
 /// Thread owning a TCP (or TLS over TCP) connection to `addr`: bytes sent on the returned Sender
 /// are written, bytes read come out of the Receiver. Ends, dropping its Sender, when it fails.
-fn stream(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>) -> (Sender<Frame>, Receiver<Vec<u8>>) {
-    let (out_tx, out_rx) = mpsc::channel::<Frame>();
-    let (in_tx, in_rx) = mpsc::channel();
+fn stream(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>) -> (SyncSender<Frame>, Receiver<Vec<u8>>) {
+    let (out_tx, out_rx) = mpsc::sync_channel::<Frame>(QUEUE);
+    // Full inbound queue blocks the reader: TCP flow control then slows the server, nothing lost.
+    let (in_tx, in_rx) = mpsc::sync_channel(QUEUE);
     std::thread::spawn(move || {
         let kind = if tls.is_some() { "TLS" } else { "TCP" };
         if let Err(e) = pump(addr, tls, out_rx, in_tx) {
@@ -279,7 +295,7 @@ fn stream(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>) -> 
 trait Duplex: Read + Write {}
 impl<T: Read + Write> Duplex for T {}
 
-fn pump(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>, rx: Receiver<Frame>, tx: Sender<Vec<u8>>) -> std::io::Result<()> {
+fn pump(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>, rx: Receiver<Frame>, tx: SyncSender<Vec<u8>>) -> std::io::Result<()> {
     let tcp = TcpStream::connect_timeout(&addr, ALLOC_TIMEOUT)?;
     tcp.set_nodelay(true)?;
     let ctl = tcp.try_clone()?; // same socket: toggles blocking under the TLS stream
@@ -348,10 +364,9 @@ fn pump(addr: SocketAddr, tls: Option<(native_tls::TlsConnector, String)>, rx: R
 }
 
 /// Token bucket sender; ends when the allocation (its Sender) is dropped.
-/// ponytail: unbounded queue, fine while PACE_BPS is far above the stream; bound it (drop
-/// oldest) if bitrates near PACE_BPS ever appear.
-fn pacer(mut send: impl FnMut(&[u8], SocketAddr) -> std::io::Result<()> + Send + 'static) -> Sender<(Vec<u8>, SocketAddr)> {
-    let (tx, rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>();
+/// Queue bounded by QUEUE: transmit() drops the newest datagram when full (offer).
+fn pacer(mut send: impl FnMut(&[u8], SocketAddr) -> std::io::Result<()> + Send + 'static) -> SyncSender<(Vec<u8>, SocketAddr)> {
+    let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, SocketAddr)>(QUEUE);
     std::thread::spawn(move || {
         let (mut tokens, mut filled) = (PACE_BURST, Instant::now());
         for (data, to) in rx {
@@ -386,7 +401,7 @@ impl Alloc {
 
     fn transmit(&self, data: Vec<u8>, to: SocketAddr) {
         match &self.io {
-            Io::Udp { paced, .. } | Io::Stream { paced, .. } => drop(paced.send((data, to))),
+            Io::Udp { paced, .. } | Io::Stream { paced, .. } => drop(offer(paced, (data, to))),
         }
     }
 }
@@ -581,7 +596,13 @@ impl Relays {
             while let Some(t) = a.client.poll_transmit(now) {
                 match &a.io {
                     Io::Udp { sock, .. } => drop(sock.send_to(&t.data, t.to)),
-                    Io::Stream { tx, .. } => drop(tx.send((t.data.to_vec(), None))),
+                    // Control is never dropped silently: a full queue means a stalled server, and
+                    // the TURN client retransmits its requests.
+                    Io::Stream { tx, .. } => {
+                        if !offer(tx, (t.data.to_vec(), None)) {
+                            eprintln!("TURN: {}: fila cheia, controle adiado", a.client.remote_addr());
+                        }
+                    }
                 }
             }
             let remote = a.client.remote_addr();
@@ -699,5 +720,27 @@ mod tests {
         let (tx, rx) = stream(addr, Some((c, "localhost".into())));
         tx.send((b"allocate".to_vec(), None)).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), b"allocate");
+    }
+
+    #[test]
+    fn pacer_queue_saturates_and_recovers() {
+        let (gate_tx, gate) = mpsc::channel::<()>();
+        let (sent_tx, sent) = mpsc::channel::<u8>();
+        let tx = pacer(move |d, _| {
+            let _ = gate.recv(); // blocked "socket" until the test opens it
+            sent_tx.send(d[0]).unwrap();
+            Ok(())
+        });
+        let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let before = STALE_DROPS.load(Relaxed);
+        let ok = (0..QUEUE + 50).filter(|_| offer(&tx, (vec![1], to))).count();
+        assert!(ok <= QUEUE + 1, "queue unbounded: {ok}");
+        assert!(STALE_DROPS.load(Relaxed) - before >= 49, "full queue must count drops");
+        drop(gate_tx); // socket drains
+        for _ in 0..ok {
+            sent.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert!(offer(&tx, (vec![2], to)), "queue must accept again after draining");
+        assert_eq!(sent.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
     }
 }
