@@ -1116,7 +1116,8 @@ fn main() {
         for p in peers.values_mut() {
             timeout = timeout.min(drain(p, &mut want_key, &mut relays, &mut host_send_err));
         }
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+        for _ in 0..turn::RECV_BUDGET {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else { break };
             busy = true;
             if let Ok(contents) = buf[..n].try_into() {
                 let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source: from, destination: addr, contents });
@@ -1127,15 +1128,14 @@ fn main() {
                 }
             }
         }
-        while let Some((source, destination, data)) = relays.recv() {
-            busy = true;
-            if let Ok(contents) = data.as_slice().try_into() {
+        busy |= relays.recv(|source, destination, data| {
+            if let Ok(contents) = data.try_into() {
                 let input = Input::Receive(Instant::now(), Receive { proto: Protocol::Udp, source, destination, contents });
                 if let Some(p) = peers.values_mut().find(|p| p.rtc.accepts(&input)) {
                     let _ = p.rtc.handle_input(input);
                 }
             }
-        }
+        });
         let now = Instant::now();
         let mut media_deadline = now + Duration::from_millis(50);
         for p in peers.values_mut() {

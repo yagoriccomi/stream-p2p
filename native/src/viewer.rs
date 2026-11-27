@@ -637,17 +637,19 @@ pub fn run(server: &str, code: &str, name: &str) {
         }
 
         // ── network: one datagram at a time, so each forwarded packet keeps its own arrival ──
-        loop {
+        for step in 0..=crate::turn::RECV_BUDGET {
+        // Finish with the normal timer/output pass, without consuming another packet.
         let held = capq.front().is_some_and(|(t, ..)| *t <= Instant::now());
-        let got = match capq.pop_front_if(|_| held) {
-            Some((_, d, f)) => {
-                buf[..d.len()].copy_from_slice(&d);
-                Ok((d.len(), f))
-            }
-            None => sock.recv_from(&mut buf),
+        let got = if step == crate::turn::RECV_BUDGET {
+            None
+        } else if let Some((_, d, f)) = capq.pop_front_if(|_| held) {
+            buf[..d.len()].copy_from_slice(&d);
+            Some((d.len(), f))
+        } else {
+            sock.recv_from(&mut buf).ok()
         };
         let now = Instant::now();
-        if let Ok((n, from)) = got {
+        if let Some((n, from)) = got {
             busy = true;
             let Ok(contents) = buf[..n].try_into() else { continue };
             let input = Input::Receive(now, Receive { proto: Protocol::Udp, source: from, destination: addr, contents });
@@ -670,7 +672,7 @@ pub fn run(server: &str, code: &str, name: &str) {
             }
         }
         if let Some(u) = up.as_mut() {
-            if got.is_err() {
+            if got.is_none() {
                 let _ = u.rtc.handle_input(Input::Timeout(now));
             }
             loop {
@@ -769,7 +771,7 @@ pub fn run(server: &str, code: &str, name: &str) {
                 }
             }
         }
-        if got.is_err() {
+        if got.is_none() {
             break;
         }
         }

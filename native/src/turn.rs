@@ -36,6 +36,8 @@ pub static FAIL: AtomicU8 = AtomicU8::new(0);
 /// Bound of every per-allocation queue (frames): ~1.5 MB of 1200-byte datagrams, about
 /// 1.5 s at 8 Mbps. Past it media is dropped (as a full UDP buffer), never the main loop blocked.
 const QUEUE: usize = 1024;
+/// Maximum receive work per input lane before servicing timers and media.
+pub const RECV_BUDGET: usize = 64;
 
 /// Non-blocking enqueue: false (and counted in STALE_DROPS) when the queue is full or closed.
 fn offer<T>(tx: &SyncSender<T>, item: T) -> bool {
@@ -437,7 +439,7 @@ pub struct Relays {
     pub sent: u64,
     pub recvd: u64,
     pub no_perm: u64,
-    queue: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
+    next_recv: usize,
     /// Last /ice.json servers ("tentar de novo" allocates them again) and why transports failed.
     servers: Vec<Server>,
     errors: VecDeque<String>,
@@ -445,7 +447,7 @@ pub struct Relays {
 
 impl Relays {
     pub fn new() -> Relays {
-        Relays { list: vec![], base: Instant::now(), gen: 0, sent: 0, recvd: 0, no_perm: 0, queue: VecDeque::new(), servers: vec![], errors: VecDeque::new() }
+        Relays { list: vec![], base: Instant::now(), gen: 0, sent: 0, recvd: 0, no_perm: 0, next_recv: 0, servers: vec![], errors: VecDeque::new() }
     }
 
     fn now(&self) -> turn_client_proto::stun::Instant {
@@ -549,50 +551,56 @@ impl Relays {
         Some(a.kind)
     }
 
-    /// Next datagram from a peer through a relay: (peer, relay address, data).
-    pub fn recv(&mut self) -> Option<(SocketAddr, SocketAddr, Vec<u8>)> {
-        if let Some(d) = self.queue.pop_front() {
-            return Some(d);
-        }
+    /// Service each allocation in turn. Poll buffered frames before reading another chunk.
+    pub fn recv(&mut self, mut deliver: impl FnMut(SocketAddr, SocketAddr, &[u8])) -> bool {
         let now = self.now();
         let mut buf = [0u8; 2048];
-        let (queue, recvd) = (&mut self.queue, &mut self.recvd);
-        for a in &mut self.list {
-            let (relay, remote) = (a.relay(), a.client.remote_addr());
-            let mut got = |d: &[u8], peer| {
+        let count = self.list.len();
+        let mut idle = 0;
+        let mut busy = false;
+        for _ in 0..RECV_BUDGET {
+            if idle == count { break; }
+            let i = self.next_recv % count;
+            self.next_recv = (i + 1) % count;
+            let a = &mut self.list[i];
+            let relay = a.relay();
+            let mut got = |data: &[u8], peer| {
                 if let Some(relay) = relay {
-                    *recvd += 1;
-                    queue.push_back((peer, relay, d.to_vec()));
+                    self.recvd += 1;
+                    deliver(peer, relay, data);
                 }
             };
             match &a.io {
                 Io::Udp { sock, .. } => {
-                    while let Ok((n, from)) = sock.recv_from(&mut buf) {
-                        if let TurnRecvRet::PeerData(d) = a.client.recv(Transmit::new(&buf[..n], UDP, from, a.local), now) {
+                    let Ok((n, from)) = sock.recv_from(&mut buf) else { idle += 1; continue };
+                    if let TurnRecvRet::PeerData(d) = a.client.recv(Transmit::new(&buf[..n], UDP, from, a.local), now) {
+                        got(d.data(), d.peer);
+                    }
+                }
+                Io::Stream { rx, .. } => {
+                    // A chunk may hold several TURN frames, or part of one: the client buffers them.
+                    if let Some(d) = a.client.poll_recv(now) {
+                        got(d.data(), d.peer);
+                    } else {
+                        let chunk = match rx.try_recv() {
+                            Ok(c) => c,
+                            Err(e) => {
+                                a.failed |= e == TryRecvError::Disconnected;
+                                idle += 1;
+                                continue;
+                            }
+                        };
+                        let remote = a.client.remote_addr();
+                        if let TurnRecvRet::PeerData(d) = a.client.recv(Transmit::new(chunk.as_slice(), TransportType::Tcp, remote, a.local), now) {
                             got(d.data(), d.peer);
                         }
                     }
                 }
-                Io::Stream { rx, .. } => loop {
-                    // A chunk may hold several TURN frames, or part of one: the client buffers them.
-                    let chunk = match rx.try_recv() {
-                        Ok(c) => c,
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            a.failed = true;
-                            break;
-                        }
-                    };
-                    if let TurnRecvRet::PeerData(d) = a.client.recv(Transmit::new(chunk.as_slice(), TransportType::Tcp, remote, a.local), now) {
-                        got(d.data(), d.peer);
-                    }
-                    while let Some(d) = a.client.poll_recv(now) {
-                        got(d.data(), d.peer);
-                    }
-                },
             }
+            busy = true;
+            idle = 0;
         }
-        queue.pop_front()
+        busy
     }
 
     /// Drive refreshes and retransmits; logs allocation results; forgets closed allocations.
@@ -670,6 +678,38 @@ impl Relays {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn control_only_stream_yields_and_resumes() {
+        let local = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let remote = SocketAddr::from(([127, 0, 0, 1], 3478));
+        let config = TurnConfig::new(TurnCredentials::new("user", "pass"));
+        let (input, rx) = mpsc::sync_channel(RECV_BUDGET + 3);
+        // STUN Binding indications: distinct transaction IDs, no peer media.
+        let indication = |id: usize| {
+            let mut bytes = vec![0u8; 20];
+            bytes[..8].copy_from_slice(&[0, 0x11, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+            bytes[16..].copy_from_slice(&(id as u32).to_be_bytes());
+            bytes
+        };
+        for id in 0..RECV_BUDGET + 3 { input.try_send(indication(id)).unwrap(); }
+        drop(input);
+        let now = Instant::now();
+        let mut relays = Relays::new();
+        relays.list.push(Alloc {
+            client: TurnClientTcp::allocate(local, remote, config).into(),
+            io: Io::Stream { tx: mpsc::sync_channel(1).0, rx, paced: mpsc::sync_channel(1).0 },
+            kind: Kind::Tcp, local, used: now, born: now, gen: 0, deleted: false, failed: false,
+            rest: vec![], user: String::new(), pass: String::new(), held: VecDeque::new(),
+        });
+        assert!(relays.recv(|_, _, _| panic!("unexpected media")));
+        assert!(!relays.list[0].failed);
+        let Io::Stream { rx, .. } = &relays.list[0].io else { unreachable!() };
+        assert_eq!(rx.try_recv().unwrap(), indication(RECV_BUDGET));
+        assert!(relays.recv(|_, _, _| panic!("unexpected media")));
+        assert!(relays.list[0].failed); // EOF only after the remaining chunks.
+        assert!(!relays.recv(|_, _, _| panic!("unexpected media")));
+    }
 
     #[test]
     fn control_recovers_in_fifo_order() {
