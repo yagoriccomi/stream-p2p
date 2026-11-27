@@ -853,8 +853,26 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
     a.extend(["--priority".to_string(), priority.into(), "--codec".into(), codec.into(), "--latency".into(), latency.into()]);
     a.extend(upload.into_iter().flat_map(|m| ["--upload".to_string(), m]));
     a.extend(src.args());
-    let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    let mut child = Command::new(std::env::current_exe()?).args(&a).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    // The GUI exe has no console: stderr goes to a log file, and its last error is the exit reason.
+    let reason = std::thread::spawn(move || {
+        let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("stream-p2p");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("native.log")).ok();
+        let mut last = None;
+        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+            let Some(line) = scrub(&line) else { continue };
+            if let Some(f) = log.as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+            if let Some(e) = line.strip_prefix("erro: ") {
+                last = Some(e.to_string());
+            }
+        }
+        last
+    });
     std::thread::spawn(move || {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(url) = line.strip_prefix("Convite: ") {
@@ -876,15 +894,27 @@ fn start(server: &str, audio: &str, name: &str, src: Src, off: &[String], priori
             }
         }
         let _ = preview.send(Msg::Stop); // child gone: the preview capture goes with it
-        let _ = app.upgrade_in_event_loop(|a| {
+        let why = reason.join().ok().flatten();
+        let _ = app.upgrade_in_event_loop(move |a| {
             if a.get_live() || a.get_starting() {
                 a.set_live(false);
                 a.set_starting(false);
-                a.set_status("A transmissão parou. Veja o motivo no registro (stderr).".into());
+                a.set_status(match why {
+                    Some(e) => format!("A transmissão parou: {e}"),
+                    None => r"A transmissão parou. Veja o motivo em %LOCALAPPDATA%\stream-p2p\native.log.".into(),
+                }.into());
             }
         });
     });
     Ok(child)
+}
+
+/// A child stderr line safe to persist: no WS traffic (invites, tokens), no URLs (room codes).
+fn scrub(line: &str) -> Option<String> {
+    if line.starts_with("ws ") {
+        return None;
+    }
+    Some(line.split(' ').map(|w| if w.contains("://") { "<url>" } else { w }).collect::<Vec<_>>().join(" "))
 }
 
 pub fn run(args: &Args) {
@@ -1558,5 +1588,15 @@ mod tests {
         assert_eq!(next_latency(2), 3);
         assert_eq!(next_latency(3), 0);
         assert_eq!(LATENCIES.map(|(v, _)| v), ["auto", "80", "150", "300"]);
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    #[test]
+    fn scrub_drops_secrets() {
+        assert_eq!(super::scrub("ws <- {\"invite\":\"x\"}"), None);
+        assert_eq!(super::scrub("erro: falhou https://s.app/#ABC123 agora").as_deref(), Some("erro: falhou <url> agora"));
+        assert_eq!(super::scrub("rede: 1.2.3.4:5 (UDP)").as_deref(), Some("rede: 1.2.3.4:5 (UDP)"));
     }
 }
