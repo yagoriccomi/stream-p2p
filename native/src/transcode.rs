@@ -66,7 +66,7 @@ impl Transcoder {
             let mut query = None;
             d11.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut query))?;
             // Constrained baseline decodes under any profile the child took (42e01f, 42001f, 4d001f).
-            let enc = Encoder::new(d11, c11, out.0, out.1, Codec::H264, false, Profile::ConstrainedBaseline, bps)?;
+            let enc = Encoder::new(d11, c11, out.0, out.1, FPS, Codec::H264, false, Profile::ConstrainedBaseline, bps)?;
             Ok(Transcoder { d11: d11.clone(), c11: c11.clone(), vdev, vctx, vp, venum, query: query.unwrap(), enc, need: 0, last_in: None, inflight: VecDeque::new(), ready: vec![], input: (w, h), out })
         }
     }

@@ -17,8 +17,15 @@ use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDe
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 pub const FPS: u32 = 60;
-pub const MAX_W: u32 = 1920;
-pub const MAX_H: u32 = 1080;
+/// Mode dimensions and nominal frame rate from web/stream.js. CLI validates the name.
+pub fn mode(name: &str) -> (u32, u32) {
+    match name {
+        "720p30" => (720, 30),
+        "1080p60" => (1080, 60),
+        "1440p60" => (1440, 60),
+        _ => unreachable!("unvalidated mode"),
+    }
+}
 
 /// Largest even size within max_w×max_h with the source's aspect; never upscales.
 pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -90,6 +97,7 @@ pub struct Screen {
     pub w: u32,
     pub h: u32,
     pub skipped: u64,
+    fps: u32,
     /// Last converted frame: WGC only delivers frames when the screen changes, so a still
     /// screen is repeated from here (keyframes for new viewers, a steady stream for the rest).
     last: Option<ID3D11Texture2D>,
@@ -100,14 +108,14 @@ pub struct Screen {
 pub const REPEAT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Scaler sw×sh → fit within MAX_W×max_h (16:9 rungs), BGRA input view on `bgra`.
-fn processor(vdev: &ID3D11VideoDevice, bgra: &ID3D11Texture2D, sw: u32, sh: u32, max_h: u32) -> Result<(u32, u32, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorInputView)> {
+fn processor(vdev: &ID3D11VideoDevice, bgra: &ID3D11Texture2D, sw: u32, sh: u32, max_h: u32, fps: u32) -> Result<(u32, u32, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor, ID3D11VideoProcessorInputView)> {
     let (w, h) = fit(sw, sh, max_h * 16 / 9, max_h);
     let cd = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
         InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-        InputFrameRate: DXGI_RATIONAL { Numerator: FPS, Denominator: 1 },
+        InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
         InputWidth: sw,
         InputHeight: sh,
-        OutputFrameRate: DXGI_RATIONAL { Numerator: FPS, Denominator: 1 },
+        OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
         OutputWidth: w,
         OutputHeight: h,
         Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
@@ -125,29 +133,29 @@ fn processor(vdev: &ID3D11VideoDevice, bgra: &ID3D11Texture2D, sw: u32, sh: u32,
 }
 
 impl Screen {
-    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, item: &GraphicsCaptureItem) -> Result<Screen> {
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, item: &GraphicsCaptureItem, max_h: u32, fps: u32) -> Result<Screen> {
         let winrt = winrt_device(device)?;
         let size = item.Size()?;
         let (sw, sh) = (size.Width as u32, size.Height as u32);
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
         let session = pool.CreateCaptureSession(item)?;
         let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 }); // 1 ms: no 60 Hz cap of its own
+        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000_000 / fps as i64 });
         session.StartCapture()?;
 
         let vdev: ID3D11VideoDevice = device.cast()?;
         let vctx: ID3D11VideoContext = ctx.cast()?;
         let bgra = tex(device, sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, None)?;
-        let (w, h, venum, vp, iv) = processor(&vdev, &bgra, sw, sh, MAX_H)?;
+        let (w, h, venum, vp, iv) = processor(&vdev, &bgra, sw, sh, max_h, fps)?;
         eprintln!("captura: {sw}x{sh} → {w}x{h}");
-        Ok(Screen { pool, _session: session, device: device.clone(), ctx: ctx.clone(), vdev, vctx, vp, venum, bgra, input_view: iv, w, h, skipped: 0, last: None, last_at: std::time::Instant::now() })
+        Ok(Screen { pool, _session: session, device: device.clone(), ctx: ctx.clone(), vdev, vctx, vp, venum, bgra, input_view: iv, w, h, skipped: 0, fps, last: None, last_at: std::time::Instant::now() })
     }
 
     /// Output height cap (rung): the enumerator fixes the output size, so a new one is built.
     pub fn scale(&mut self, max_h: u32) -> Result<()> {
         let mut d = D3D11_TEXTURE2D_DESC::default();
         unsafe { self.bgra.GetDesc(&mut d) };
-        let (w, h, venum, vp, iv) = processor(&self.vdev, &self.bgra, d.Width, d.Height, max_h)?;
+        let (w, h, venum, vp, iv) = processor(&self.vdev, &self.bgra, d.Width, d.Height, max_h, self.fps)?;
         (self.w, self.h, self.venum, self.vp, self.input_view, self.last) = (w, h, venum, vp, iv, None);
         Ok(())
     }

@@ -61,7 +61,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TY
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
-use capture::{Screen, Synth, FPS, MAX_H, MAX_W};
+use capture::{Screen, Synth};
 use encode::{Codec, Encoder, Faults, Profile, E_UNEXPECTED};
 use net::{Answer, Peer, PT_OPUS};
 
@@ -232,15 +232,15 @@ fn d3d() -> (ID3D11Device, ID3D11DeviceContext) {
 /// Hardware MFT first; without one, the Microsoft software MFT (catalog §2.9 "sem GPU").
 /// Formats other than H.264 exist only on the GPU: if that MFT fails, H.264 takes over.
 /// Err only when even the software MFT does not open: the caller decides (exit at start, retry later).
-fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bps: u32) -> windows::core::Result<Encoder> {
+fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, fps: u32, codec: Codec, software: bool, profile: Profile, bps: u32) -> windows::core::Result<Encoder> {
     if codec != Codec::H264 {
-        match Encoder::new(device, ctx, w, h, codec, false, profile, bps) {
+        match Encoder::new(device, ctx, w, h, fps, codec, false, profile, bps) {
             Ok(e) => return Ok(e),
             Err(e) => eprintln!("aviso: este PC não codifica {} ({e}); usando H.264", codec.label()),
         }
     }
     if !software {
-        match Encoder::new(device, ctx, w, h, Codec::H264, false, profile, bps) {
+        match Encoder::new(device, ctx, w, h, fps, Codec::H264, false, profile, bps) {
             Ok(e) => return Ok(e),
             Err(e) => eprintln!("aviso: Sua placa de vídeo não codifica vídeo ({e}). A transmissão vai usar mais processador (MFT H.264 de software)."),
         }
@@ -248,7 +248,7 @@ fn make_encoder(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32
     if std::env::var("SP2P_TEST_SW_FAIL").is_ok() {
         return Err(windows::core::Error::new(E_UNEXPECTED, "falha injetada no MFT de software (teste)"));
     }
-    Encoder::new(device, ctx, w, h, Codec::H264, true, profile, bps)
+    Encoder::new(device, ctx, w, h, fps, Codec::H264, true, profile, bps)
 }
 
 /// Encoder did not reopen: warn and schedule the next try. Backoff 1 s doubling to 30 s.
@@ -262,14 +262,14 @@ fn reopen_failed(e: &windows::core::Error, codec: Codec, sw: bool, wait: Duratio
 
 enum Source {
     Screen(Screen),
-    Synth(Synth, Instant),
+    Synth(Synth),
 }
 
 /// Output height for a target rate. Down below 2500/1000 kbps (NVENC at 1080p does not go under
 /// ~2 Mbps, so the BWE collapses); back up only 25% above the line (no flapping).
-fn rung(kbps: u32, cur: u32) -> u32 {
-    let up = |line: u32| if cur < MAX_H.min(if line == 2500 { 1080 } else { 720 }) { line * 5 / 4 } else { line };
-    if kbps < up(1000) { 540 } else if kbps < up(2500) { 720 } else { MAX_H }
+fn rung(kbps: u32, cur: u32, max_h: u32) -> u32 {
+    let up = |line: u32| if cur < max_h.min(if line == 2500 { 1080 } else { 720 }) { line * 5 / 4 } else { line };
+    if kbps < up(1000) { 540 } else if kbps < up(2500) { 720 } else { max_h }
 }
 
 impl Source {
@@ -277,9 +277,8 @@ impl Source {
     fn scale(&mut self, max_h: u32) -> windows::core::Result<()> {
         match self {
             Source::Screen(s) => s.scale(max_h),
-            Source::Synth(s, _) => {
-                let (w, h) = capture::fit(MAX_W, MAX_H, max_h * 16 / 9, max_h);
-                *s = Synth::new(w, h);
+            Source::Synth(s) => {
+                *s = Synth::new(max_h * 16 / 9, max_h);
                 Ok(())
             }
         }
@@ -288,18 +287,18 @@ impl Source {
     fn size(&self) -> (u32, u32) {
         match self {
             Source::Screen(s) => (s.w, s.h),
-            Source::Synth(s, _) => (s.w, s.h),
+            Source::Synth(s) => (s.w, s.h),
         }
     }
 }
 
 /// The `source` command's target: `synth`, a `window` (HWND) or a `monitor` index.
-fn open_source(v: &Value, device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> windows::core::Result<Source> {
+fn open_source(v: &Value, device: &ID3D11Device, ctx: &ID3D11DeviceContext, max_h: u32, fps: u32) -> windows::core::Result<Source> {
     if v["synth"].as_bool() == Some(true) {
-        return Ok(Source::Synth(Synth::new(MAX_W, MAX_H), Instant::now()));
+        return Ok(Source::Synth(Synth::new(max_h * 16 / 9, max_h)));
     }
     let item = capture::item(v["monitor"].as_u64().map(|m| m as usize), v["window"].as_i64().map(|h| h as isize))?;
-    Screen::new(device, ctx, &item).map(Source::Screen)
+    Screen::new(device, ctx, &item, max_h, fps).map(Source::Screen)
 }
 
 /// What gives way when the network tightens (web/stream.js PRIORITIES, default balanced).
@@ -333,16 +332,16 @@ impl Priority {
     /// balanced holds 60 until the estimate halves, then drops fps down to 30.
     /// ponytail: fps blurs instead of lowering the resolution (the web's maintain-framerate); a smaller
     /// output means a new video processor and encoder, a live resize if blur shows on text.
-    fn degrade(self, est: Option<u64>, cap: u32) -> (u32, u32) {
-        let Some(est) = est else { return (cap, FPS) };
+    fn degrade(self, est: Option<u64>, cap: u32, max_fps: u32) -> (u32, u32) {
+        let Some(est) = est else { return (cap, max_fps) };
         let kbps = ((est * 3 / 4) as u32).clamp(300, cap); // ponytail: 25% headroom, str0m probes overshoot the link ~20% and the HW encoder overshoots its target
         let ratio = kbps as f64 / cap as f64;
         let fps = match self {
-            Priority::Fps => FPS as f64,
-            Priority::Balanced if ratio >= 0.5 => FPS as f64,
-            Priority::Balanced => (FPS as f64 * ratio * 2.0).max(30.0),
-            Priority::Quality if ratio >= 0.9 => FPS as f64,
-            Priority::Quality => (FPS as f64 * ratio).max(15.0),
+            Priority::Fps => max_fps as f64,
+            Priority::Balanced if ratio >= 0.5 => max_fps as f64,
+            Priority::Balanced => (max_fps as f64 * ratio * 2.0).max(30.0),
+            Priority::Quality if ratio >= 0.9 => max_fps as f64,
+            Priority::Quality => (max_fps as f64 * ratio).max(15.0),
         };
         (kbps, fps.round() as u32)
     }
@@ -539,10 +538,11 @@ fn main() {
         }
     }
     let (device, ctx) = d3d();
+    let (max_h, fps) = capture::mode(&args.mode);
     let mut source = if args.synth {
-        Source::Synth(Synth::new(MAX_W, MAX_H), Instant::now())
+        Source::Synth(Synth::new(max_h * 16 / 9, max_h))
     } else {
-        match capture::item(args.monitor, args.window).and_then(|item| Screen::new(&device, &ctx, &item)) {
+        match capture::item(args.monitor, args.window).and_then(|item| Screen::new(&device, &ctx, &item, max_h, fps)) {
             Ok(s) => Source::Screen(s),
             Err(e) => {
                 eprintln!("erro: não foi possível capturar a tela: {e}");
@@ -558,7 +558,7 @@ fn main() {
     // ponytail: the software MFT is H.264 only; --encoder software forces H.264.
     let mut offered: Vec<Codec> = probed.iter().map(|p| p.0).filter(|&c| !args.software || c == Codec::H264).collect();
     let (want, mut notice) = encode::pick(args.codec, &offered);
-    let mut enc = make_encoder(&device, &ctx, w, h, want, args.software, profile, args.kbps * 1000).unwrap_or_else(|e| {
+    let mut enc = make_encoder(&device, &ctx, w, h, fps, want, args.software, profile, args.kbps * 1000).unwrap_or_else(|e| {
         eprintln!("erro: nem o codificador H.264 de software abriu: {e}");
         std::process::exit(1); // only the first open may exit; later ones retry (`retry`)
     });
@@ -571,12 +571,12 @@ fn main() {
     }
     // Plan B by necessity (not --encoder software): the window warns after the invite [ADR §2.9].
     let no_gpu = enc.software && !args.software;
-    eprintln!("codificador: {} {} ({w}x{h}@{FPS}, {} kbps, perfil {:06x})", enc.codec.label(), enc.name, args.kbps, profile.level_id());
+    eprintln!("codificador: {} {} ({w}x{h}@{fps}, {} kbps, perfil {:06x})", enc.codec.label(), enc.name, args.kbps, profile.level_id());
     let mut priority = args.priority;
     let mut cap_kbps = args.kbps; // --kbps or the last "bitrate" command: BWE never goes above it
     let mut bwe_override: Option<u64> = None;
     let mut uplink: Option<Uplink> = None;
-    let mut target_fps = FPS;
+    let mut target_fps = fps;
     let mut next_feed = Instant::now();
     let mut degrade_at = Instant::now();
     let mut ceiling: Option<(u32, Instant)> = None; // see the collapse ceiling in the priority block
@@ -585,7 +585,6 @@ fn main() {
     let mut relays = turn::Relays::new();
 
     let start = Instant::now();
-    let frame_iv = Duration::from_nanos(1_000_000_000 / FPS as u64);
     let mut start_sent = false;
     let latency_json = match args.latency.as_str() {
         "80" => json!(80),
@@ -609,7 +608,7 @@ fn main() {
         capture::tex(&device, w, h, DXGI_FORMAT_NV12, Some(&f)).expect("black frame")
     };
     let mut black = black_tex(w, h);
-    let mut cap_h = MAX_H; // resolution rung (`rung`)
+    let mut cap_h = max_h; // resolution rung (`rung`)
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut need_input = 0u32;
     let mut want_key = false;
@@ -707,7 +706,7 @@ fn main() {
                             live.push(json!({"event": "fallback", "from": p.codec.label(), "to": "H.264", "atMs": start.elapsed().as_millis() as u64}));
                             notice = Some(n);
                             let (bps, sw) = (enc.bitrate, args.software);
-                            match make_encoder(&device, &ctx, w, h, Codec::H264, sw, profile, bps) {
+                            match make_encoder(&device, &ctx, w, h, fps, Codec::H264, sw, profile, bps) {
                                 Ok(e) => drop(std::mem::replace(&mut enc, e)),
                                 Err(e) => retry = Some(reopen_failed(&e, Codec::H264, sw, Duration::ZERO)),
                             }
@@ -732,7 +731,7 @@ fn main() {
                         if profile != Profile::ConstrainedBaseline {
                             profile = Profile::ConstrainedBaseline;
                             let (sw, bps, codec) = (enc.software, enc.bitrate, enc.codec);
-                            match make_encoder(&device, &ctx, w, h, codec, sw, profile, bps) {
+                            match make_encoder(&device, &ctx, w, h, fps, codec, sw, profile, bps) {
                                 Ok(e) => drop(std::mem::replace(&mut enc, e)),
                                 Err(e) => retry = Some(reopen_failed(&e, codec, sw, Duration::ZERO)),
                             }
@@ -848,11 +847,12 @@ fn main() {
                 }
                 "source" => {
                     let t0 = Instant::now();
-                    let r = open_source(&v, &device, &ctx).map(|next| {
+                    let r = open_source(&v, &device, &ctx, cap_h, fps).map(|next| {
                         source = next;
                         if source.size() != (w, h) {
                             (w, h) = source.size();
-                            match make_encoder(&device, &ctx, w, h, enc.codec, enc.software, profile, enc.bitrate) {
+                            black = black_tex(w, h);
+                            match make_encoder(&device, &ctx, w, h, fps, enc.codec, enc.software, profile, enc.bitrate) {
                                 Ok(e) => drop(std::mem::replace(&mut enc, e)),
                                 Err(e) => retry = Some(reopen_failed(&e, enc.codec, enc.software, Duration::ZERO)),
                             }
@@ -879,7 +879,7 @@ fn main() {
         // ── encoder ──
         if let Some((at, wait, codec, sw)) = retry {
             if Instant::now() >= at {
-                retry = match make_encoder(&device, &ctx, w, h, codec, sw, profile, enc.bitrate) {
+                retry = match make_encoder(&device, &ctx, w, h, fps, codec, sw, profile, enc.bitrate) {
                     Ok(e) => {
                         drop(std::mem::replace(&mut enc, e));
                         need_input = 0;
@@ -930,7 +930,7 @@ fn main() {
         if degrade_at <= Instant::now() {
             degrade_at = Instant::now() + Duration::from_millis(500);
             let est = bwe_override.or_else(|| peers.values().filter(|p| p.connected).filter_map(|p| p.bwe_kbps).min());
-            let (mut kbps, fps) = priority.degrade(est, cap_kbps);
+            let (mut kbps, adapted_fps) = priority.degrade(est, cap_kbps, fps);
             // A collapse (estimate under half the current rate) means the link overflowed: the
             // estimate climbed past it. Hold 70% of the rate that broke it for 30 s, or it climbs
             // straight back into the same overflow (measured: 1660 kbps on a 1500 link, 0 fps for 5 s).
@@ -948,8 +948,8 @@ fn main() {
             if (kbps as f64 - cur).abs() > cur * 0.1 || (kbps == cap_kbps && enc.bitrate != cap_kbps * 1000) {
                 let _ = enc.set_bitrate(kbps * 1000);
             }
-            target_fps = fps;
-            let r = rung(kbps, cap_h);
+            target_fps = adapted_fps;
+            let r = rung(kbps, cap_h, max_h);
             if r != cap_h && retry.is_none() {
                 match source.scale(r) {
                     Ok(()) => {
@@ -959,7 +959,7 @@ fn main() {
                             eprintln!("degrau: {kbps} kbps → {w}x{h}");
                             black = black_tex(w, h);
                             // Same reopen as a source switch; a fresh encoder starts on an IDR.
-                            match make_encoder(&device, &ctx, w, h, enc.codec, enc.software, profile, kbps * 1000) {
+                            match make_encoder(&device, &ctx, w, h, fps, enc.codec, enc.software, profile, kbps * 1000) {
                                 Ok(e) => drop(std::mem::replace(&mut enc, e)),
                                 Err(e) => retry = Some(reopen_failed(&e, enc.codec, enc.software, Duration::ZERO)),
                             }
@@ -974,30 +974,22 @@ fn main() {
         }
         let t0 = Instant::now();
         // Fewer frames for quality: the encoder only takes one every 1/target_fps.
-        let pace_ok = target_fps >= FPS || t0 >= next_feed;
+        let pace_ok = t0 >= next_feed;
         let need_input_paced = if pace_ok { need_input } else { 0 };
         let nv12 = match &mut source {
             Source::Screen(s) => s.next(need_input_paced > 0, want_key && last_key.elapsed() >= KEY_MIN_GAP).unwrap_or_else(|e| {
                 eprintln!("captura: {e}");
                 None
             }),
-            Source::Synth(s, next) => {
-                if t0 >= *next {
-                    *next = (*next + frame_iv).max(t0);
-                    if need_input_paced > 0 {
-                        capture::tex(&device, s.w, s.h, DXGI_FORMAT_NV12, Some(s.draw())).ok()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            Source::Synth(s) if need_input_paced > 0 => {
+                capture::tex(&device, s.w, s.h, DXGI_FORMAT_NV12, Some(s.draw())).ok()
             }
+            Source::Synth(_) => None,
         };
         if let Some(nv12) = nv12.filter(|_| retry.is_none()).map(|f| if paused { black.clone() } else { f }) {
             busy = true;
             let iv = Duration::from_nanos(1_000_000_000 / target_fps.max(1) as u64);
-            next_feed = next_feed.max(t0 - iv) + iv; // on schedule, never a burst after a late frame
+            next_feed = (next_feed + iv).max(t0 + iv / 2); // on schedule, never a burst after a late frame
             c.captured += 1;
             if want_key && last_key.elapsed() >= KEY_MIN_GAP {
                 enc.force_key();
@@ -1040,7 +1032,7 @@ fn main() {
                     notice = Some(n.into()); // stats: the format/encoder in use changed
                 }
                 let t = Instant::now();
-                match make_encoder(&device, &ctx, w, h, codec, sw, profile, bps) {
+                match make_encoder(&device, &ctx, w, h, fps, codec, sw, profile, bps) {
                     Ok(e) => drop(std::mem::replace(&mut enc, e)),
                     Err(e) => retry = Some(reopen_failed(&e, codec, sw, Duration::ZERO)),
                 }
@@ -1111,7 +1103,7 @@ fn main() {
         // ── srcStats: what leaves the presenter (web/app.js sends it too) ──
         if src_stats_at.elapsed() >= Duration::from_secs(2) && !peers.is_empty() {
             let secs = src_stats_at.elapsed().as_secs_f64();
-            signaling.send(json!({"type": "srcStats", "capture": {"w": w, "h": h, "fps": FPS}, "w": w, "h": h,
+            signaling.send(json!({"type": "srcStats", "capture": {"w": w, "h": h, "fps": fps}, "w": w, "h": h,
                 "fps": (src_frames as f64 / secs).round(), "kbps": (src_bytes as f64 * 8.0 / 1000.0 / secs).round(), "codec": "H264", "limit": "none"}));
             (src_bytes, src_frames, src_stats_at) = (0, 0, Instant::now());
         }
@@ -1281,15 +1273,21 @@ mod tests {
     #[test]
     fn rung_steps_down_and_up_with_hysteresis() {
         use super::rung;
-        assert_eq!(rung(8000, 1080), 1080);
-        assert_eq!(rung(2400, 1080), 720);
-        assert_eq!(rung(900, 720), 540);
-        assert_eq!(rung(300, 1080), 540);
-        assert_eq!(rung(1100, 540), 540); // inside the band: stays
-        assert_eq!(rung(1300, 540), 720);
-        assert_eq!(rung(2600, 720), 720);
-        assert_eq!(rung(3200, 720), 1080);
-        assert_eq!(rung(1100, 720), 720);
+        for (mode, height, fps) in [("720p30", 720, 30), ("1440p60", 1440, 60)] {
+            assert_eq!(capture::mode(mode), (height, fps));
+            assert_eq!(rung(8000, 540, height), height);
+            assert_eq!(Priority::Fps.degrade(None, 8000, fps), (8000, fps));
+            assert_eq!(capture::fit(640, 480, height * 16 / 9, height), (640, 480));
+        }
+        assert_eq!(rung(8000, 1080, 1080), 1080);
+        assert_eq!(rung(2400, 1080, 1080), 720);
+        assert_eq!(rung(900, 720, 1080), 540);
+        assert_eq!(rung(300, 1080, 1080), 540);
+        assert_eq!(rung(1100, 540, 1080), 540); // inside the band: stays
+        assert_eq!(rung(1300, 540, 1080), 720);
+        assert_eq!(rung(2600, 720, 1080), 720);
+        assert_eq!(rung(3200, 720, 1080), 1080);
+        assert_eq!(rung(1100, 720, 1080), 720);
     }
     use super::*;
 
@@ -1299,14 +1297,14 @@ mod tests {
 
     #[test]
     fn priority_degrades_what_was_asked() {
-        assert_eq!(Priority::Balanced.degrade(None, 8000), (8000, 60));
-        assert_eq!(Priority::Fps.degrade(Some(2000), 8000), (1500, 60));
-        assert_eq!(Priority::Quality.degrade(Some(2000), 8000), (1500, 15));
-        assert_eq!(Priority::Quality.degrade(Some(6000), 8000), (4500, 34));
-        assert_eq!(Priority::Balanced.degrade(Some(6000), 8000), (4500, 60));
-        assert_eq!(Priority::Balanced.degrade(Some(3000), 8000), (2250, 34));
-        assert_eq!(Priority::Balanced.degrade(Some(50_000), 8000), (8000, 60)); // never above the ceiling
-        assert_eq!(Priority::Fps.degrade(Some(100), 8000), (300, 60)); // floor
+        assert_eq!(Priority::Balanced.degrade(None, 8000, 60), (8000, 60));
+        assert_eq!(Priority::Fps.degrade(Some(2000), 8000, 60), (1500, 60));
+        assert_eq!(Priority::Quality.degrade(Some(2000), 8000, 60), (1500, 15));
+        assert_eq!(Priority::Quality.degrade(Some(6000), 8000, 60), (4500, 34));
+        assert_eq!(Priority::Balanced.degrade(Some(6000), 8000, 60), (4500, 60));
+        assert_eq!(Priority::Balanced.degrade(Some(3000), 8000, 60), (2250, 34));
+        assert_eq!(Priority::Balanced.degrade(Some(50_000), 8000, 60), (8000, 60)); // never above the ceiling
+        assert_eq!(Priority::Fps.degrade(Some(100), 8000, 60), (300, 60)); // floor
         assert_eq!(args(&["--server", "http://x", "--priority", "quality"]).unwrap().priority, Priority::Quality);
         assert!(args(&["--server", "http://x", "--priority", "x"]).is_err());
     }
@@ -1342,7 +1340,7 @@ mod tests {
         let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let (device, ctx) = d3d();
         std::env::set_var("SP2P_TEST_SW_FAIL", "1");
-        let r = make_encoder(&device, &ctx, 640, 360, Codec::H264, true, Profile::ConstrainedBaseline, 2_000_000);
+        let r = make_encoder(&device, &ctx, 640, 360, 60, Codec::H264, true, Profile::ConstrainedBaseline, 2_000_000);
         std::env::remove_var("SP2P_TEST_SW_FAIL");
         assert_eq!(r.err().map(|e| e.code()), Some(E_UNEXPECTED));
         let mut wait = Duration::ZERO;
@@ -1364,7 +1362,7 @@ mod tests {
         std::env::set_var("SP2P_NO_HW_ENCODER", "1");
         let probed = encode::probe();
         let (device, ctx) = d3d();
-        let enc = make_encoder(&device, &ctx, 640, 360, Codec::H265, false, Profile::ConstrainedBaseline, 2_000_000);
+        let enc = make_encoder(&device, &ctx, 640, 360, 60, Codec::H265, false, Profile::ConstrainedBaseline, 2_000_000);
         std::env::remove_var("SP2P_NO_HW_ENCODER");
         assert_eq!(probed, vec![(Codec::H264, "software".to_string())]);
         let enc = enc.unwrap();
@@ -1377,7 +1375,7 @@ mod tests {
     fn take_without_pending_output_is_e_unexpected() {
         use windows::Win32::Media::MediaFoundation::{METransformHaveOutput, METransformNeedInput};
         let (device, ctx) = d3d();
-        let Ok(mut enc) = Encoder::new(&device, &ctx, 640, 360, Codec::H264, false, Profile::ConstrainedBaseline, 2_000_000) else {
+        let Ok(mut enc) = Encoder::new(&device, &ctx, 640, 360, 60, Codec::H264, false, Profile::ConstrainedBaseline, 2_000_000) else {
             return; // no GPU MFT (or SP2P_NO_HW_ENCODER from the test beside this one)
         };
         if enc.sync() {

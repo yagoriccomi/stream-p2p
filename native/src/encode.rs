@@ -9,7 +9,6 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 
-use crate::capture::FPS;
 
 /// H.264 profile: the MFT's profile and the SDP profile-level-id announced for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,13 +172,13 @@ pub(crate) fn var_bool(v: bool) -> VARIANT {
     x
 }
 
-fn media_type(sub: &GUID, w: u32, h: u32) -> Result<IMFMediaType> {
+fn media_type(sub: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         t.SetGUID(&MF_MT_SUBTYPE, sub)?;
         t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
-        t.SetUINT64(&MF_MT_FRAME_RATE, ((FPS as u64) << 32) | 1)?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         Ok(t)
@@ -198,11 +197,12 @@ pub struct Encoder {
     pub codec: Codec,
     pub software: bool,
     pub bitrate: u32,
+    fps: u32,
 }
 
 impl Encoder {
     /// Hardware MFT on `device`'s adapter, or the software MFT.
-    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, codec: Codec, software: bool, profile: Profile, bitrate: u32) -> Result<Encoder> {
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, w: u32, h: u32, fps: u32, codec: Codec, software: bool, profile: Profile, bitrate: u32) -> Result<Encoder> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
             let (mft, events, name) = if software && codec == Codec::H264 {
@@ -229,9 +229,9 @@ impl Encoder {
             let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_u32(eAVEncCommonRateControlMode_CBR.0 as u32));
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(bitrate));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0));
-            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &var_u32(FPS * 10)); // GOP 10 s + keyframe on demand [ADR §2.5]
+            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &var_u32(fps * 10)); // GOP 10 s + keyframe on demand [ADR §2.5]
 
-            let ot = media_type(&codec.subtype(), w, h)?;
+            let ot = media_type(&codec.subtype(), w, h, fps)?;
             ot.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             match codec {
                 Codec::H264 => ot.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.mft().0 as u32)?,
@@ -239,12 +239,12 @@ impl Encoder {
                 _ => {}
             }
             mft.SetOutputType(0, &ot, 0)?;
-            mft.SetInputType(0, &media_type(&MFVideoFormat_NV12, w, h)?, 0)?;
+            mft.SetInputType(0, &media_type(&MFVideoFormat_NV12, w, h, fps)?, 0)?;
             let info = mft.GetOutputStreamInfo(0)?;
             let provides_samples = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32) != 0;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Encoder { mft, events, api, ctx: ctx.clone(), staging: None, provides_samples, out_size: info.cbSize.max(4 << 20), name, codec, software, bitrate })
+            Ok(Encoder { mft, events, api, ctx: ctx.clone(), staging: None, provides_samples, out_size: info.cbSize.max(4 << 20), name, codec, software, bitrate, fps })
         }
     }
 
@@ -276,7 +276,7 @@ impl Encoder {
             let s = MFCreateSample()?;
             s.AddBuffer(&buf)?;
             s.SetSampleTime(t100ns)?;
-            s.SetSampleDuration(10_000_000 / FPS as i64)?;
+            s.SetSampleDuration(10_000_000 / self.fps as i64)?;
             self.mft.ProcessInput(0, &s, 0)
         }
     }
