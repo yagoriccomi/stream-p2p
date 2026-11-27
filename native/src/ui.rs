@@ -732,7 +732,21 @@ fn on_event(a: &App, m: serde_json::Value) {
         _ => {}
     }
     if let Some(t) = crate::room::status(&m) {
-        a.set_status(t.into());
+        a.set_status(t.as_str().into());
+        // App.status is not rendered. Show server feedback even before the session opens.
+        let icon = match m["type"].as_str() {
+            Some("error") => MB_ICONERROR,
+            Some("notice") => MB_ICONINFORMATION,
+            _ => return,
+        };
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let window = a.window().window_handle();
+        let parent = match window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(w)) => Some(HWND(w.hwnd.get() as _)),
+            _ => None,
+        };
+        let text: Vec<u16> = t.encode_utf16().chain([0]).collect();
+        unsafe { MessageBoxW(parent, PCWSTR(text.as_ptr()), windows::core::w!("Stream P2P"), MB_OK | icon) };
     }
 }
 

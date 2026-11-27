@@ -205,6 +205,17 @@ mod tests {
     }
 
     #[test]
+    fn server_feedback_survives_the_event_pipe() {
+        for (kind, code, reason) in [("error", 400, "Digite um apelido."), ("notice", 409, "Você pode pedir de novo.")] {
+            let message = json!({"type": kind, "op": "create", "code": code, "reason": reason});
+            let line = event(&message, "").unwrap();
+            let decoded = serde_json::from_str(line.strip_prefix("Evento: ").unwrap()).unwrap();
+            assert_eq!(decoded, message);
+            assert_eq!(status(&decoded).as_deref(), Some(reason));
+        }
+    }
+
+    #[test]
     fn status_texts() {
         assert_eq!(status(&json!({"type": "error", "op": "rename", "reason": "x"})).unwrap(), "Não deu para trocar o apelido: x");
         assert!(status(&json!({"type": "forceMute", "by": "Ana"})).unwrap().starts_with("Ana silenciou"));
