@@ -76,6 +76,26 @@ const MAX_ERRORS: usize = 10; // kept for the diagnostic
 /// One write to the TCP/TLS stream: a whole TURN frame, and when it was queued if it is media
 /// (droppable); None for TURN control messages, never dropped.
 type Frame = (Vec<u8>, Option<Instant>);
+
+const HELD_CONTROL_LIMIT: usize = 64;
+
+fn send_control(tx: &SyncSender<Frame>, held: &mut VecDeque<Vec<u8>>, mut fresh: impl Iterator<Item = Vec<u8>>) -> Result<(), &'static str> {
+    while let Some(d) = held.pop_front().or_else(|| fresh.next()) {
+        match tx.try_send((d, None)) {
+            Ok(()) => continue,
+            Err(TrySendError::Disconnected(_)) => return Err("canal de controle fechado"),
+            Err(TrySendError::Full((d, _))) => held.push_front(d),
+        }
+        for d in fresh {
+            if held.len() >= HELD_CONTROL_LIMIT {
+                return Err("limite da fila de controle excedido");
+            }
+            held.push_back(d);
+        }
+        break;
+    }
+    Ok(())
+}
 // Pacing of datagrams to the TURN server. str0m runs without BWE (no pacer), so a keyframe leaves
 // as one burst of ~150 datagrams, more than a TURN server's default 64 KB receive buffer holds
 // (pion on Windows dropped ~5% of a 1080p60 stream). Chrome paces; this does the same, coarsely,
@@ -596,30 +616,22 @@ impl Relays {
                 eprintln!("TURN: alocação antiga {} ({}) liberada", a.client.remote_addr(), a.kind.name());
                 return false;
             }
-            if let Io::Stream { tx, .. } = &a.io {
-                while let Some(d) = a.held.pop_front() {
-                    if let Err(TrySendError::Full((d, _))) = tx.try_send((d, None)) {
-                        a.held.push_front(d);
-                        break;
-                    }
-                }
-            }
-            while let Some(t) = a.client.poll_transmit(now) {
-                match &a.io {
-                    Io::Udp { sock, .. } => drop(sock.send_to(&t.data, t.to)),
-                    // Control is never dropped: a full queue holds it for the next poll.
-                    Io::Stream { tx, .. } => {
-                        let d = t.data.to_vec();
-                        if !a.held.is_empty() {
-                            a.held.push_back(d);
-                        } else if let Err(TrySendError::Full((d, _))) = tx.try_send((d, None)) {
-                            eprintln!("TURN: {}: fila cheia, controle adiado", a.client.remote_addr());
-                            a.held.push_back(d);
-                        }
-                    }
-                }
-            }
             let remote = a.client.remote_addr();
+            match &a.io {
+                Io::Udp { sock, .. } => {
+                    while let Some(t) = a.client.poll_transmit(now) {
+                        drop(sock.send_to(&t.data, t.to));
+                    }
+                }
+                // Control is never silently dropped: retry in order or fail the allocation.
+                Io::Stream { tx, .. } => {
+                    let fresh = std::iter::from_fn(|| a.client.poll_transmit(now).map(|t| t.data.to_vec()));
+                    if let Err(why) = send_control(tx, &mut a.held, fresh) {
+                        errors.push(format!("{} {remote}: {why}; alocação encerrada", a.kind.name()));
+                        a.failed = true;
+                    }
+                }
+            }
             while let Some(e) = a.client.poll_event() {
                 match e {
                     TurnEvent::AllocationCreated(_, relay) => eprintln!("TURN: relay {relay} via {remote} ({})", a.kind.name()),
@@ -658,6 +670,29 @@ impl Relays {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn control_recovers_in_fifo_order() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut held = VecDeque::new();
+        send_control(&tx, &mut held, (0..3).map(|n| vec![n])).unwrap();
+        assert_eq!(rx.recv().unwrap(), (vec![0], None));
+        send_control(&tx, &mut held, std::iter::once(vec![3])).unwrap();
+        for n in 1..=3 {
+            assert_eq!(rx.try_recv().unwrap(), (vec![n], None));
+            send_control(&tx, &mut held, std::iter::empty()).unwrap();
+        }
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn control_overflow_fails_at_limit() {
+        let (tx, _rx) = mpsc::sync_channel(0);
+        let mut held = VecDeque::new();
+        send_control(&tx, &mut held, (0..HELD_CONTROL_LIMIT).map(|_| vec![1])).unwrap();
+        assert_eq!(send_control(&tx, &mut held, std::iter::once(vec![2])), Err("limite da fila de controle excedido"));
+        assert_eq!(held.len(), HELD_CONTROL_LIMIT);
+    }
 
     #[test]
     fn urls() {
