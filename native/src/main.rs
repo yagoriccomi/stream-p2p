@@ -440,7 +440,40 @@ fn main() {
 
     let mut me = String::new();
     let mut code: Option<String> = None;
+    let mut vc = voice::Voice::new(&args.voice, args.voice_aec);
+
+    let sock = net::bind().unwrap_or_else(|e| {
+        eprintln!("erro: UDP: {e}");
+        std::process::exit(1);
+    });
+    let addr: SocketAddr = sock.local_addr().unwrap();
+    eprintln!("rede: {addr} (UDP)");
+
+    let mut buf = vec![0u8; 2000];
+    let sync_voice = |vc: &mut voice::Voice, s: &Value, me: &str| {
+        let ids: Vec<String> = s["members"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        vc.sync(me, &ids, addr, &signaling);
+    };
+    let voice_event = |vc: &mut voice::Voice, m: &Value| {
+        match m["type"].as_str().unwrap_or_default() {
+            "vsignal" => vc.signal(m["from"].as_str().unwrap_or_default(), &m["data"], addr, &signaling),
+            "peerLeft" => vc.drop_peer(m["id"].as_str().unwrap_or_default()),
+            "forceMute" => {
+                vc.mic = false;
+                signaling.send(json!({"type": "mic", "on": false}));
+                eprintln!("voz: {} silenciou seu microfone para todos", m["by"].as_str().unwrap_or("?"));
+            }
+            _ => {}
+        }
+    };
+    let voice_command = |vc: &mut voice::Voice, v: &Value, joined: bool| {
+        let was = vc.mic;
+        vc.command(v);
+        if args.voice == "off" { vc.mic = false; }
+        if joined && vc.mic != was { signaling.send(json!({"type":"mic", "on":vc.mic})); }
+    };
     if args.lobby {
+        vc.mic = args.voice == "tone";
         loop {
             while let Ok(m) = signaling.rx.try_recv() {
                 match m["type"].as_str() {
@@ -451,18 +484,33 @@ fn main() {
                             None => json!({"type":"create", "name":args.name, "device":device_id}),
                         });
                     }
-                    Some("session") if code.is_none() => {
-                        if let Some(c) = m["session"]["code"].as_str() {
-                            code = Some(c.into());
-                            println!("Convite: {}", ws::invite(&args.server, c));
-                            signaling.send(json!({"type":"mic","on":false}));
+                    Some("session") => {
+                        if code.is_none() {
+                            if let Some(c) = m["session"]["code"].as_str() {
+                                code = Some(c.into());
+                                println!("Convite: {}", ws::invite(&args.server, c));
+                                signaling.send(json!({"type":"mic", "on":vc.mic}));
+                            }
                         }
+                        sync_voice(&mut vc, &m["session"], &me);
                     }
+                    Some("_closed") => vc.clear(),
                     _ => {}
                 }
+                voice_event(&mut vc, &m);
                 if let Some(e) = room::event(&m, &me) { println!("{e}"); }
                 if m["type"] == "ended" { return; }
             }
+            let now = Instant::now();
+            for _ in 0..turn::RECV_BUDGET {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else { break };
+                if let Ok(contents) = buf[..n].try_into() {
+                    vc.accepts(Input::Receive(now, Receive { proto: Protocol::Udp, source: from, destination: addr, contents }));
+                }
+            }
+            vc.tick(now);
+            vc.poll(&sock, now, true, now);
+            vc.retry(now, addr, &signaling);
             if let Ok(v) = cmd_rx.recv_timeout(Duration::from_millis(5)) {
                 if v["cmd"] == "publish" && code.is_some() {
                     args.window = v["window"].as_i64().filter(|h| *h != 0).map(|h| h as isize);
@@ -476,6 +524,7 @@ fn main() {
                     if let Some(l) = v["latency"].as_str() { args.latency = l.into(); }
                     break;
                 }
+                if v["cmd"] == "voice" { voice_command(&mut vc, &v, code.is_some()); }
                 if let Some(w) = room::to_ws(&v) { signaling.send(w); }
                 if v["cmd"] == "end" { signaling.send(json!({"type":"end"})); }
                 if v["cmd"] == "settings" { signaling.send(json!({"type":"settings", "patch":v["patch"]})); }
@@ -526,15 +575,6 @@ fn main() {
     let mut degrade_at = Instant::now();
     let mut ceiling: Option<(u32, Instant)> = None; // see the collapse ceiling in the priority block
     let mut audio = audio::Audio::new(&args.audio, args.window, args.exclude.clone());
-    let mut vc = voice::Voice::new(&args.voice, args.voice_aec);
-
-    let sock = net::bind().unwrap_or_else(|e| {
-        eprintln!("erro: UDP: {e}");
-        std::process::exit(1);
-    });
-    let addr: SocketAddr = sock.local_addr().unwrap();
-    eprintln!("rede: {addr} (UDP)");
-
     let turn_rx = turn::watch(args.server.clone());
     let mut relays = turn::Relays::new();
 
@@ -581,7 +621,6 @@ fn main() {
     let mut src_stats_at = Instant::now();
     let mut src_bytes = 0u64;
     let mut src_frames = 0u64;
-    let mut buf = vec![0u8; 2000];
     let mut host_send_err = 0u64;
     let mut turn_warned = false;
 
@@ -598,6 +637,7 @@ fn main() {
                 println!("{e}"); // slice 6b: the window's chat/people/status (room.rs)
                 let _ = std::io::stdout().flush();
             }
+            voice_event(&mut vc, &m);
             match m["type"].as_str().unwrap_or_default() {
                 "_open" => eprintln!("servidor: conectado"),
                 "_closed" => {
@@ -617,8 +657,7 @@ fn main() {
                     let s = &m["session"];
                     let first = code.is_none();
                     code = s["code"].as_str().map(String::from).or(code);
-                    let ids: Vec<String> = s["members"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-                    vc.sync(&me, &ids, addr, &signaling);
+                    sync_voice(&mut vc, s, &me);
                     if first {
                         signaling.send(json!({"type": "mic", "on": vc.mic}));
                         if let Some(c) = &code {
@@ -699,13 +738,6 @@ fn main() {
                         peers.insert(from, np);
                         live.push(json!({"event": "fallback", "from": format!("{was:06x}"), "to": "42e01f", "atMs": start.elapsed().as_millis() as u64}));
                     }
-                }
-                "vsignal" => vc.signal(m["from"].as_str().unwrap_or_default(), &m["data"], addr, &signaling),
-                "peerLeft" => vc.drop_peer(m["id"].as_str().unwrap_or_default()),
-                "forceMute" => {
-                    vc.mic = false;
-                    signaling.send(json!({"type": "mic", "on": false}));
-                    eprintln!("voz: {} silenciou seu microfone para todos", m["by"].as_str().unwrap_or("?"));
                 }
                 "streamEnded" => peers.clear(),
                 "ended" => {
@@ -791,13 +823,7 @@ fn main() {
                         signaling.send(json!({"type": "streamState", "audio": on}));
                     }
                 }
-                "voice" => {
-                    let was = vc.mic;
-                    vc.command(&v);
-                    if vc.mic != was {
-                        signaling.send(json!({"type": "mic", "on": vc.mic}));
-                    }
-                }
+                "voice" => voice_command(&mut vc, &v, code.is_some()),
                 "priority" => {
                     let p = v["value"].as_str().and_then(Priority::parse);
                     live.push(json!({"cmd": "priority", "value": v["value"], "ok": p.is_some(), "atMs": start.elapsed().as_millis() as u64}));
