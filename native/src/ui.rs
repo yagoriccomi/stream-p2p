@@ -694,6 +694,20 @@ fn render_turn(a: &App) {
 
 /// A server message the child forwarded (`Evento: {..}`, room.rs).
 fn on_event(a: &App, m: serde_json::Value) {
+    let in_session = a.get_screen() == "sessao";
+    if let Some(t) = crate::room::conn_banner(&m, in_session) {
+        a.set_conn_text(t.into());
+    }
+    if let Some(msg) = crate::room::rejoin_failed(&m, in_session) {
+        a.set_conn_text("".into());
+        a.set_live(false);
+        a.set_starting(false);
+        a.set_invite("".into());
+        a.set_screen("home".into());
+        a.set_status(msg.as_str().into());
+        show_feedback(a, &msg, MB_ICONERROR);
+        return;
+    }
     match m["type"].as_str().unwrap_or_default() {
         "session" => {
             let s = &m["session"];
@@ -961,6 +975,7 @@ fn start(server: &str, audio: &str, voice: &str, name: &str, src: Option<Src>, m
         child_callback(&presenter, &id, &app, move |a| {
             slot.lock().unwrap().take();
             let _ = preview.send(Msg::Stop); // child gone: the preview capture goes with it
+            a.set_conn_text("".into());
             let in_room = !a.get_invite().is_empty();
             a.set_invite("".into());
             if in_room || a.get_live() || a.get_starting() {
@@ -1309,12 +1324,15 @@ pub fn run(args: &Args) {
                 if let Some((role, c)) = child.lock().unwrap().as_mut() {
                     if **role != Role::Presenter { return; }
                     let mut v = src.cmd();
+                    let (mode_name, kbps) = MODES[a.get_quality_index().clamp(0, 2) as usize];
                     v["cmd"] = json!("publish");
                     v["audio"] = json!(a.get_stream_audio());
                     v["priority"] = json!(PRIORITIES[a.get_priority_index().clamp(0, 2) as usize]);
                     v["codec"] = json!(CODECS[a.get_codec_index().clamp(0, 4) as usize]);
                     v["upload"] = json!(load_upload());
                     v["latency"] = json!(LATENCIES[latency_idx.get()].0);
+                    v["mode"] = json!(mode_name);
+                    v["kbps"] = json!(kbps);
                     cmd(c, v);
                     voice_cmd(c, &a);
                     committed.set(Some(src));
@@ -1446,7 +1464,8 @@ pub fn run(args: &Args) {
                         let done = slot.clone();
                         child_callback(&slot, &id, &weak, move |a| {
                             done.lock().unwrap().take();
-                            if joined {
+                            a.set_conn_text("".into());
+                            if joined && !rejected {
                                 a.set_screen("home".into());
                                 a.set_status("Espectador encerrado.".into());
                             } else if !rejected {
@@ -1520,6 +1539,7 @@ pub fn run(args: &Args) {
         a.set_live(false);
         a.set_starting(false);
         a.set_invite("".into());
+        a.set_conn_text("".into());
         a.set_screen("home".into());
     } });
     {

@@ -475,23 +475,32 @@ fn main() {
     };
     if args.lobby {
         vc.mic = args.voice == "tone";
+        let mut announce_mic = true;
         loop {
             while let Ok(m) = signaling.rx.try_recv() {
                 match m["type"].as_str() {
                     Some("hello") => {
                         me = m["id"].as_str().unwrap_or_default().into();
+                        announce_mic = true;
                         signaling.send(match &code {
                             Some(c) => json!({"type":"join", "code":c, "name":args.name, "device":device_id}),
                             None => json!({"type":"create", "name":args.name, "device":device_id}),
                         });
                     }
                     Some("session") => {
+                        if let Some(n) = m["session"]["members"].as_array().into_iter().flatten().find(|p| p["id"] == me).and_then(|p| p["name"].as_str()) {
+                            args.name = n.into();
+                        }
                         if code.is_none() {
                             if let Some(c) = m["session"]["code"].as_str() {
                                 code = Some(c.into());
                                 println!("Convite: {}", ws::invite(&args.server, c));
-                                signaling.send(json!({"type":"mic", "on":vc.mic}));
+                                let _ = std::io::stdout().flush();
                             }
+                        }
+                        if announce_mic {
+                            signaling.send(json!({"type":"mic", "on":vc.mic}));
+                            announce_mic = false;
                         }
                         sync_voice(&mut vc, &m["session"], &me);
                     }
@@ -499,8 +508,11 @@ fn main() {
                     _ => {}
                 }
                 voice_event(&mut vc, &m);
-                if let Some(e) = room::event(&m, &me) { println!("{e}"); }
-                if m["type"] == "ended" { return; }
+                if let Some(e) = room::event(&m, &me) {
+                    println!("{e}");
+                    let _ = std::io::stdout().flush();
+                }
+                if m["type"] == "ended" || (m["type"] == "error" && m["op"] == "join" && code.is_some()) { return; }
             }
             let now = Instant::now();
             for _ in 0..turn::RECV_BUDGET {
@@ -588,6 +600,7 @@ fn main() {
 
     let start = Instant::now();
     let mut start_sent = false;
+    let mut announce_mic = !args.lobby;
     let latency_json = match args.latency.as_str() {
         "80" => json!(80),
         "150" => json!(150),
@@ -655,6 +668,7 @@ fn main() {
                 }
                 "hello" => {
                     me = m["id"].as_str().unwrap_or_default().to_string();
+                    announce_mic = true;
                     match &code {
                         None => signaling.send(json!({"type": "create", "name": args.name, "device": device_id})),
                         Some(c) => signaling.send(json!({"type": "join", "code": c, "name": args.name, "device": device_id})),
@@ -662,11 +676,17 @@ fn main() {
                 }
                 "session" => {
                     let s = &m["session"];
+                    if let Some(n) = s["members"].as_array().into_iter().flatten().find(|p| p["id"] == me).and_then(|p| p["name"].as_str()) {
+                        args.name = n.into();
+                    }
                     let first = code.is_none();
                     code = s["code"].as_str().map(String::from).or(code);
                     sync_voice(&mut vc, s, &me);
-                    if first {
+                    if announce_mic {
                         signaling.send(json!({"type": "mic", "on": vc.mic}));
+                        announce_mic = false;
+                    }
+                    if first {
                         if let Some(c) = &code {
                             println!("Convite: {}", ws::invite(&args.server, c));
                             if let Some(n) = &notice {
@@ -685,6 +705,7 @@ fn main() {
                         eprintln!("transmissão: iniciada ({})", args.mode);
                     }
                 }
+                "error" if m["op"] == "join" && code.is_some() => return,
                 "child" => {
                     let id = m["id"].as_str().unwrap_or_default().to_string();
                     let (p, data) = Peer::offer(&id, addr, &relays.candidates(), enc.codec, profile, &offered, args.bwe.then_some(cap_kbps));

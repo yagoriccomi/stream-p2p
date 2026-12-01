@@ -9,7 +9,7 @@ import { TopBar, RequestBanner, PresenterPanel, PresenterChip, Dock } from "sess
 import { SidePanel, SidePerson, ChatMsg, MetricRow } from "side-panel.slint";
 import { SourceDialog, SourceItem, AudioApp as SrcApp } from "source.slint";
 import { VolumeDrawer, SettingsDrawer, PersonVolume } from "drawers.slint";
-import { ContextMenu, MenuItem, Backdrop, RenameDialog, PassTurnDialog, PassTarget, ConfirmDialog } from "overlays.slint";
+import { ContextMenu, MenuItem, Backdrop, RenameDialog, PassTurnDialog, PassTarget, ConfirmDialog, ConnBanner } from "overlays.slint";
 
 // Slice 6b: one row of the people panel (web .person: name, role, volume only for me, actions).
 export struct Person { id: string, name: string, you: bool, mic: bool, role: string, live: bool, vol: float,
@@ -53,6 +53,7 @@ export component App inherits Window {
     in property <string> invite;
     in-out property <string> join-status;
     in property <string> status;
+    in property <string> conn-text;
     callback source-changed(int);
     callback toggle(bool);
     // Voice (slice 6), same keys as the web: V push-to-talk (held), M mic, D deafen.
@@ -416,6 +417,10 @@ export component App inherits Window {
                 text: root.confirm == "kick" ? "Remover da sessão?" : root.confirm == "ban" ? "Bloquear nesta sessão?" : "Passar a posse da sessão?";
                 answered(ok) => { if ok { root.act(root.confirm, root.confirm-id); } root.confirm = ""; }
             }
+        }
+        if root.conn-text != "": ConnBanner {
+            x: (parent.width - self.width) / 2; y: 0;
+            text: root.conn-text;
         }
     }
 }

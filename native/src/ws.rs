@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{client_tls, Message};
 
-const BACKOFF: [u64; 4] = [1, 2, 4, 5];
+const BACKOFF: [u64; 5] = [1, 2, 4, 8, 10];
 
 /// http(s)://host[:port][/...] → ws(s)://host[:port]/ (the WS lives at the page's host).
 pub fn ws_url(server: &str) -> Result<String, String> {
@@ -49,9 +49,13 @@ impl Ws {
         thread::spawn(move || {
             let mut attempt = 0usize;
             loop {
-                match run(&url, &in_tx, &out_rx) {
+                let mut opened = false;
+                match run(&url, &in_tx, &out_rx, &mut opened) {
                     Ok(()) => return, // main loop went away
                     Err(e) => {
+                        if opened {
+                            attempt = 0;
+                        }
                         if in_tx.send(json!({"type": "_closed", "reason": e})).is_err() {
                             return;
                         }
@@ -68,7 +72,7 @@ impl Ws {
 }
 
 /// One socket's life. Ok: the main loop is gone. Err: the link dropped.
-fn run(url: &str, inbox: &Sender<Value>, outbox: &Receiver<Value>) -> Result<(), String> {
+fn run(url: &str, inbox: &Sender<Value>, outbox: &Receiver<Value>, opened: &mut bool) -> Result<(), String> {
     let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or_default();
     let addr = if host.contains(':') { host.to_string() } else if url.starts_with("wss") { format!("{host}:443") } else { format!("{host}:80") };
     let tcp = TcpStream::connect(&addr).map_err(|e| format!("{addr}: {e}"))?;
@@ -82,6 +86,7 @@ fn run(url: &str, inbox: &Sender<Value>, outbox: &Receiver<Value>) -> Result<(),
         _ => Ok(()),
     }
     .map_err(|e| e.to_string())?;
+    *opened = true;
     if inbox.send(json!({"type": "_open"})).is_err() {
         return Ok(());
     }

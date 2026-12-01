@@ -42,7 +42,7 @@ pub fn event(m: &Value, me: &str) -> Option<String> {
             m["me"] = json!(me);
             Some(format!("Evento: {m}"))
         }
-        "chat" | "error" | "notice" | "forceMute" | "ended" | "yourTurn" => Some(format!("Evento: {m}")),
+        "chat" | "error" | "notice" | "forceMute" | "ended" | "yourTurn" | "_closed" | "hello" => Some(format!("Evento: {m}")),
         _ => None,
     }
 }
@@ -140,6 +140,24 @@ pub fn tz_bias() -> i64 {
     let mut tz = TIME_ZONE_INFORMATION::default();
     let r = unsafe { GetTimeZoneInformation(&mut tz) };
     (tz.Bias + if r == 2 { tz.DaylightBias } else { tz.StandardBias }) as i64
+}
+
+/// Connection banner text (web/app.js #conn): Some("") hides it, None leaves it alone.
+pub fn conn_banner(m: &Value, in_session: bool) -> Option<&'static str> {
+    match m["type"].as_str()? {
+        "_closed" => Some(if in_session { "Reconectando à sessão…" } else { "Reconectando ao servidor…" }),
+        "hello" | "session" | "ended" => Some(""),
+        _ => None,
+    }
+}
+
+/// Rejoin rejected by the server (web/app.js onError op === 'join' && pending === 'rejoin').
+pub fn rejoin_failed(m: &Value, in_session: bool) -> Option<String> {
+    if in_session && m["type"] == "error" && m["op"] == "join" {
+        Some(format!("Não deu para voltar à sessão. {}", m["reason"].as_str().unwrap_or_default()))
+    } else {
+        None
+    }
 }
 
 /// Status line for errors and notices, in the web's words (web/app.js).
@@ -245,5 +263,23 @@ mod tests {
         assert_eq!(turn(&g("b", 10), "b", 5).label, "Transmitir agora");
         assert_eq!(turn(&g("a", 10), "b", 50).label, "Transmitir");
         assert!(!turn(&g("a", 10), "b", 50).paused);
+    }
+
+    #[test]
+    fn reconnect_banner_and_rejoin_error() {
+        assert!(event(&json!({"type": "_closed", "reason": "eof"}), "").is_some());
+        assert!(event(&json!({"type": "hello", "id": "p1"}), "").is_some());
+        assert_eq!(conn_banner(&json!({"type": "_closed"}), true), Some("Reconectando à sessão…"));
+        assert_eq!(conn_banner(&json!({"type": "_closed"}), false), Some("Reconectando ao servidor…"));
+        assert_eq!(conn_banner(&json!({"type": "hello"}), true), Some(""));
+        assert_eq!(conn_banner(&json!({"type": "session"}), true), Some(""));
+        assert_eq!(conn_banner(&json!({"type": "ended"}), true), Some(""));
+        assert_eq!(conn_banner(&json!({"type": "chat"}), true), None);
+        assert_eq!(
+            rejoin_failed(&json!({"type": "error", "op": "join", "reason": "A sessão terminou."}), true).as_deref(),
+            Some("Não deu para voltar à sessão. A sessão terminou.")
+        );
+        assert_eq!(rejoin_failed(&json!({"type": "error", "op": "join", "reason": "x"}), false), None);
+        assert_eq!(rejoin_failed(&json!({"type": "error", "op": "rename", "reason": "x"}), true), None);
     }
 }

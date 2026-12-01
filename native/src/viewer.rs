@@ -473,6 +473,7 @@ pub fn run(server: &str, code: &str, name: &str, voice: &str, aec: bool) {
     // Separate ICE tuples keep voice and video from claiming the same UDP datagrams.
     let voice_sock = crate::net::bind().expect("UDP de voz");
     let voice_addr = voice_sock.local_addr().unwrap();
+    let mut my_name = name.to_string();
     let mut me = String::new();
     let mut announce_mic = true;
     let mut vc = crate::voice::Voice::new(voice, aec);
@@ -566,9 +567,12 @@ pub fn run(server: &str, code: &str, name: &str, voice: &str, aec: bool) {
                     me = m["id"].as_str().unwrap_or_default().to_string();
                     vc.clear();
                     announce_mic = true;
-                    signaling.send(json!({"type": "join", "code": code, "name": name, "device": device_id}));
+                    signaling.send(json!({"type": "join", "code": code, "name": my_name, "device": device_id}));
                 }
                 "session" => {
+                    if let Some(n) = m["session"]["members"].as_array().into_iter().flatten().find(|p| p["id"] == me).and_then(|p| p["name"].as_str()) {
+                        my_name = n.into();
+                    }
                     let ids: Vec<_> = m["session"]["members"].as_array().into_iter().flatten().filter_map(|p| p["id"].as_str().map(String::from)).collect();
                     vc.sync(&me, &ids, voice_addr, &signaling);
                     if announce_mic {
